@@ -58,11 +58,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,9 +81,11 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.AudioConstants
+import com.example.audio.PcMediaMode
 import com.example.service.AudioBridgeTileService
 import com.example.service.AudioSourceType
 import com.example.ui.components.ChannelsScreen
+import com.example.ui.components.CinemaVideoPlayer
 import com.example.ui.components.ReceiverScreen
 import com.example.ui.components.RecentsScreen
 import com.example.ui.components.SenderScreen
@@ -86,6 +93,7 @@ import com.example.ui.theme.AudioBridgeTheme
 import com.example.viewmodel.AppMode
 import com.example.viewmodel.AudioBridgeViewModel
 import com.example.viewmodel.RecentConnectionType
+import com.example.viewmodel.ReceiverSourceType
 import com.example.viewmodel.ThemeMode
 
 class MainActivity : ComponentActivity() {
@@ -275,7 +283,41 @@ fun AudioBridgeApp(
     val videoFramesCount by viewModel.videoFramesCount.collectAsStateWithLifecycle()
     val activePcMediaMode by viewModel.activePcMediaMode.collectAsStateWithLifecycle()
 
+    var isVideoMinimized by remember { mutableStateOf(false) }
+
+    val hasActiveVideoStream = isReceiving &&
+        receiverSourceType == ReceiverSourceType.COMPUTER &&
+        (isVideoReceiving || activePcMediaMode != PcMediaMode.AUDIO)
+
+    LaunchedEffect(hasActiveVideoStream) {
+        if (!hasActiveVideoStream) {
+            isVideoMinimized = false
+        }
+    }
+
+    val isImmersiveVideoPlayer = selectedMode == AppMode.RECEIVER && hasActiveVideoStream && !isVideoMinimized
+
+    if (isImmersiveVideoPlayer) {
+        CinemaVideoPlayer(
+            pcIp = pcIp,
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            videoFramesCount = videoFramesCount,
+            hasAudio = activePcMediaMode != PcMediaMode.VIDEO,
+            volume = receiverVolume,
+            isDarkTheme = isDarkTheme,
+            onVolumeChange = viewModel::setReceiverVolume,
+            onStopClick = onRequestStopReceiver,
+            onMinimize = { isVideoMinimized = true },
+            onAttachSurface = viewModel::attachVideoSurface,
+            onDetachSurface = viewModel::detachVideoSurface,
+            modifier = Modifier.fillMaxSize()
+        )
+        return
+    }
+
     Scaffold(
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets,
         topBar = {
             CenterAlignedTopAppBar(
                 navigationIcon = {
@@ -395,6 +437,7 @@ fun AudioBridgeApp(
                         activePcMediaMode = activePcMediaMode,
                         onAttachVideoSurface = viewModel::attachVideoSurface,
                         onDetachVideoSurface = viewModel::detachVideoSurface,
+                        onExpandVideoFullscreen = { isVideoMinimized = false },
                         onReceiverSourceChange = viewModel::setReceiverSourceType,
                         onPcIpChange = viewModel::setPcIp,
                         onVolumeChange = viewModel::setReceiverVolume,

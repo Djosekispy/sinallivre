@@ -86,6 +86,7 @@ fun ReceiverScreen(
     activePcMediaMode: PcMediaMode = PcMediaMode.AUDIO,
     onAttachVideoSurface: (Surface?) -> Unit = {},
     onDetachVideoSurface: (Surface) -> Unit = {},
+    onExpandVideoFullscreen: () -> Unit = {},
     onReceiverSourceChange: (ReceiverSourceType) -> Unit,
     onPcIpChange: (String) -> Unit,
     onVolumeChange: (Float) -> Unit,
@@ -103,7 +104,6 @@ fun ReceiverScreen(
     val showVideoPreview = isComputerMode && isReceiving && (isVideoReceiving || activePcMediaMode != PcMediaMode.AUDIO)
     val hasAudioStream = !isComputerMode || activePcMediaMode != PcMediaMode.VIDEO
     var showQrDialog by remember { mutableStateOf(false) }
-    var isVideoFullscreen by remember { mutableStateOf(false) }
 
     val isMuted = hasAudioStream && volume <= 0.001f
 
@@ -159,31 +159,19 @@ fun ReceiverScreen(
         )
     }
 
-    if (isVideoFullscreen && showVideoPreview) {
-        FullscreenVideoDialog(
-            videoWidth = videoWidth,
-            videoHeight = videoHeight,
-            hasAudio = hasAudioStream,
-            volume = volume,
-            onVolumeChange = onVolumeChange,
-            onStopClick = onStopClick,
-            onAttachSurface = onAttachVideoSurface,
-            onDetachSurface = onDetachVideoSurface,
-            onDismiss = { isVideoFullscreen = false }
-        )
-    } else if (isVideoFullscreen && !showVideoPreview) {
-        isVideoFullscreen = false
-    }
-
     if (showVideoPreview) {
         Column(
             modifier = modifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .widthIn(max = 600.dp)
+                    .fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -211,15 +199,6 @@ fun ReceiverScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (pcIp.isNotBlank()) {
-                            Text(
-                                text = pcIp,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = JetBrainsMono,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
-                        }
                     }
                 }
 
@@ -256,21 +235,24 @@ fun ReceiverScreen(
                 }
             }
 
-            PcVideoStage(
+            PcVideoMiniCard(
+                pcIp = pcIp,
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
                 videoFramesCount = videoFramesCount,
-                hasAudio = hasAudioStream,
-                volume = volume,
-                isFullscreen = isVideoFullscreen,
-                onVolumeChange = onVolumeChange,
                 onAttachSurface = onAttachVideoSurface,
                 onDetachSurface = onDetachVideoSurface,
-                onEnterFullscreen = { isVideoFullscreen = true },
+                onExpandFullscreen = onExpandVideoFullscreen,
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
+                    .widthIn(max = 600.dp)
+                    .clickable(onClick = onExpandVideoFullscreen)
             )
+
+            if (hasAudioStream) {
+                Box(modifier = Modifier.widthIn(max = 600.dp)) {
+                    VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
+                }
+            }
         }
         return
     }
