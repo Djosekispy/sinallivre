@@ -1277,10 +1277,9 @@ class LinuxAudioBridgeEngine:
                 "gst-launch-1.0", "-q",
                 "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true", "keepalive-time=1000",
                 "!", "videoconvert",
-                "!", "videorate",
-                "!", "video/x-raw,max-framerate=24/1",
-                "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast", "bitrate=2200", "key-int-max=24",
-                "!", "video/x-h264,profile=baseline,stream-format=byte-stream,alignment=nal",
+                "!", "video/x-raw,format=I420",
+                "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast", "bitrate=2200", "key-int-max=24", "bframes=0", "byte-stream=true",
+                "!", "video/x-h264,stream-format=byte-stream",
                 "!", "fdsink", "fd=1",
             ]
             vproc = subprocess.Popen(
