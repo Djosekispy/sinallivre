@@ -18,12 +18,16 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import android.view.Surface
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.audio.AudioConstants
 import com.example.audio.AudioPcmUtils
 import com.example.audio.JitterBuffer
+import com.example.audio.PcMediaMode
+import com.example.video.VideoStreamReceiver
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -68,17 +72,39 @@ class AudioReceiverService : Service() {
 
     private val jitterBuffer = JitterBuffer()
     private val isTcpStreamingActive = AtomicBoolean(false)
+    private val videoReceiver by lazy { VideoStreamReceiver(::createTcpSocketForIp) }
 
     companion object {
         private const val TAG = "AudioReceiverService"
         private const val NOTIFICATION_ID = 1002
         private const val CHANNEL_ID = "audio_bridge_receiver_channel"
 
+        @Volatile
+        private var activeInstance: AudioReceiverService? = null
+
+        @Volatile
+        private var pendingSurface: Surface? = null
+
         private val _isReceiving = MutableStateFlow(false)
         val isReceiving: StateFlow<Boolean> = _isReceiving.asStateFlow()
 
         private val _isConnecting = MutableStateFlow(false)
         val isConnecting: StateFlow<Boolean> = _isConnecting.asStateFlow()
+
+        private val _isVideoReceiving = MutableStateFlow(false)
+        val isVideoReceiving: StateFlow<Boolean> = _isVideoReceiving.asStateFlow()
+
+        private val _videoWidth = MutableStateFlow(0)
+        val videoWidth: StateFlow<Int> = _videoWidth.asStateFlow()
+
+        private val _videoHeight = MutableStateFlow(0)
+        val videoHeight: StateFlow<Int> = _videoHeight.asStateFlow()
+
+        private val _videoFramesCount = MutableStateFlow(0L)
+        val videoFramesCount: StateFlow<Long> = _videoFramesCount.asStateFlow()
+
+        private val _activePcMediaMode = MutableStateFlow(PcMediaMode.AUDIO)
+        val activePcMediaMode: StateFlow<PcMediaMode> = _activePcMediaMode.asStateFlow()
 
         private val _volume = MutableStateFlow(1.0f)
         val volume: StateFlow<Float> = _volume.asStateFlow()
@@ -101,6 +127,18 @@ class AudioReceiverService : Service() {
         private val _errorMessage = MutableStateFlow<String?>(null)
         val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
+        fun attachVideoSurface(surface: Surface?) {
+            pendingSurface = surface
+            activeInstance?.videoReceiver?.attachSurface(surface)
+        }
+
+        fun detachVideoSurface(surface: Surface) {
+            if (pendingSurface === surface) {
+                pendingSurface = null
+            }
+            activeInstance?.videoReceiver?.detachSurface(surface)
+        }
+
         fun setVolume(vol: Float) {
             val clamped = vol.coerceIn(0f, 1f)
             if (clamped > 0f) {
@@ -117,7 +155,21 @@ class AudioReceiverService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
+        serviceScope.launch {
+            videoReceiver.isVideoReceiving.collect { _isVideoReceiving.value = it }
+        }
+        serviceScope.launch {
+            videoReceiver.videoWidth.collect { _videoWidth.value = it }
+        }
+        serviceScope.launch {
+            videoReceiver.videoHeight.collect { _videoHeight.value = it }
+        }
+        serviceScope.launch {
+            videoReceiver.videoFramesCount.collect { _videoFramesCount.value = it }
+        }
+        pendingSurface?.let { videoReceiver.attachSurface(it) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -137,7 +189,13 @@ class AudioReceiverService : Service() {
         if (action == AudioConstants.ACTION_START_RECEIVER) {
             val listenPort = intent.getIntExtra(AudioConstants.EXTRA_LISTEN_PORT, AudioConstants.DEFAULT_PORT)
             val pcIp = intent.getStringExtra(AudioConstants.EXTRA_PC_IP)?.trim().orEmpty()
+            val videoPort = intent.getIntExtra(AudioConstants.EXTRA_VIDEO_PORT, AudioConstants.DEFAULT_VIDEO_PORT)
+            val pcMediaMode = intent.getStringExtra(AudioConstants.EXTRA_PC_MEDIA_MODE)?.let { raw ->
+                runCatching { PcMediaMode.valueOf(raw) }.getOrNull()
+            } ?: PcMediaMode.AUDIO
+
             lastIsPcMode = pcIp.isNotEmpty()
+            _activePcMediaMode.value = if (lastIsPcMode) pcMediaMode else PcMediaMode.AUDIO
 
             if (_isMuted.value) {
                 _isMuted.value = false
@@ -150,7 +208,7 @@ class AudioReceiverService : Service() {
             acquireLocks()
 
             if (pcIp.isNotEmpty()) {
-                startPcClientReceiver(pcIp, listenPort)
+                startPcClientReceiver(pcIp, listenPort, pcMediaMode, videoPort)
             } else {
                 startLocalNetworkReceiver(listenPort)
             }
@@ -177,7 +235,9 @@ class AudioReceiverService : Service() {
 
     private fun buildStatusText(isPcMode: Boolean, muted: Boolean): String {
         return when {
-            muted -> "Som silenciado"
+            muted && _activePcMediaMode.value != PcMediaMode.VIDEO -> "Som silenciado"
+            isPcMode && _activePcMediaMode.value == PcMediaMode.VIDEO -> "A receber vídeo do computador"
+            isPcMode && _activePcMediaMode.value == PcMediaMode.AUDIO_VIDEO -> "A receber vídeo e áudio do PC"
             isPcMode -> "Ligado ao computador"
             else -> "Receptor activo"
         }
@@ -380,24 +440,85 @@ class AudioReceiverService : Service() {
 
     /**
      * Modo 1: Liga-se directamente ao servidor TCP do computador (Wi-Fi ou cabo USB via ADB)
-     * e reproduz o fluxo PCM 16-bit 44100 Hz Estéreo em tempo real.
+     * e reproduz áudio (PCM 44100 Hz), vídeo (H.264/JPEG) ou ambos em tempo real.
      */
-    private fun startPcClientReceiver(pcIp: String, port: Int) {
+    private fun startPcClientReceiver(
+        pcIp: String,
+        port: Int,
+        mediaMode: PcMediaMode = PcMediaMode.AUDIO,
+        videoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT
+    ) {
         stopReceiverResourcesOnly()
         _errorMessage.value = null
         _totalReceivedCount.value = 0
         _isConnecting.value = true
         _isReceiving.value = true
 
-        val track = createAndStartAudioTrack()
-        if (track == null) {
-            _isConnecting.value = false
-            _isReceiving.value = false
-            stopSelf()
-            return
+        val track = if (mediaMode != PcMediaMode.VIDEO) {
+            createAndStartAudioTrack().also {
+                if (it == null) {
+                    _isConnecting.value = false
+                    _isReceiving.value = false
+                    stopSelf()
+                    return
+                }
+            }
+        } else {
+            null
         }
 
         pcClientJob = serviceScope.launch {
+            val videoConnected = CompletableDeferred<Boolean>()
+            val videoEnded = CompletableDeferred<Unit>()
+            val audioConnectedFlag = AtomicBoolean(false)
+
+            videoReceiver.start(
+                pcIp = pcIp,
+                videoPort = videoPort,
+                connectTimeoutMs = if (mediaMode == PcMediaMode.AUDIO) 1500 else 4000,
+                onConnected = {
+                    _isConnecting.value = false
+                    _activePcMediaMode.value = if (audioConnectedFlag.get() && track != null) {
+                        PcMediaMode.AUDIO_VIDEO
+                    } else if (mediaMode == PcMediaMode.VIDEO || !audioConnectedFlag.get()) {
+                        PcMediaMode.VIDEO
+                    } else {
+                        PcMediaMode.AUDIO_VIDEO
+                    }
+                    updateNotification()
+                    videoConnected.complete(true)
+                },
+                onConnectFailed = { err ->
+                    videoConnected.complete(false)
+                    videoEnded.complete(Unit)
+                    if (mediaMode == PcMediaMode.VIDEO && _isReceiving.value) {
+                        _errorMessage.value = when (err) {
+                            is ConnectException -> "Porta de vídeo $videoPort fechada em $pcIp. Active Vídeo no PC."
+                            is SocketTimeoutException -> "Sem resposta de vídeo de $pcIp:$videoPort."
+                            else -> "Falha ao ligar ao vídeo do PC (${err.localizedMessage ?: "erro de rede"})."
+                        }
+                    }
+                },
+                onStreamEnded = {
+                    videoEnded.complete(Unit)
+                }
+            )
+
+            if (mediaMode == PcMediaMode.VIDEO || track == null) {
+                val ok = videoConnected.await()
+                if (ok) {
+                    videoEnded.await()
+                    if (_isReceiving.value && _errorMessage.value == null) {
+                        _errorMessage.value = "O computador encerrou a transmissão de vídeo."
+                    }
+                }
+                _isConnecting.value = false
+                stopReceiver()
+                stopSelf()
+                return@launch
+            }
+
+            var audioErrorToReport: String? = null
             try {
                 val socket = createTcpSocketForIp(pcIp).apply {
                     tcpNoDelay = true
@@ -407,41 +528,73 @@ class AudioReceiverService : Service() {
                 tcpClientSocket = socket
                 socket.connect(InetSocketAddress(pcIp, port), 4000)
 
+                audioConnectedFlag.set(true)
                 _isConnecting.value = false
                 isTcpStreamingActive.set(true)
+                if (videoReceiver.isVideoReceiving.value) {
+                    _activePcMediaMode.value = PcMediaMode.AUDIO_VIDEO
+                } else {
+                    _activePcMediaMode.value = PcMediaMode.AUDIO
+                }
+                updateNotification()
 
                 streamPcmFromInputStream(socket.getInputStream(), track)
 
-                // Ligação terminada normalmente pelo computador
-                if (_isReceiving.value) {
+                if (videoReceiver.isVideoReceiving.value) {
+                    _activePcMediaMode.value = PcMediaMode.VIDEO
+                    updateNotification()
+                    videoEnded.await()
+                }
+
+                if (_isReceiving.value && _errorMessage.value == null) {
                     _errorMessage.value = "O computador encerrou a transmissão."
                 }
             } catch (e: ConnectException) {
                 if (_isReceiving.value) {
-                    Log.e(TAG, "Ligação recusada pelo PC ($pcIp:$port)", e)
-                    _errorMessage.value = "Porta $port fechada em $pcIp. Inicie AudioBridge no PC."
+                    val hasVideo = videoConnected.await()
+                    if (hasVideo) {
+                        _activePcMediaMode.value = PcMediaMode.VIDEO
+                        updateNotification()
+                        videoEnded.await()
+                        if (_isReceiving.value && _errorMessage.value == null) {
+                            _errorMessage.value = "O computador encerrou a transmissão."
+                        }
+                    } else {
+                        Log.e(TAG, "Ligação recusada pelo PC ($pcIp:$port)", e)
+                        audioErrorToReport = "Porta $port fechada em $pcIp. Inicie AudioBridge no PC."
+                    }
                 }
             } catch (e: SocketTimeoutException) {
                 if (_isReceiving.value) {
-                    Log.e(TAG, "Timeout ao ligar ao PC ($pcIp:$port)", e)
-                    _errorMessage.value = "Sem resposta de $pcIp:$port. Verifique a firewall do PC ou o IP."
+                    val hasVideo = videoConnected.await()
+                    if (hasVideo) {
+                        _activePcMediaMode.value = PcMediaMode.VIDEO
+                        updateNotification()
+                        videoEnded.await()
+                    } else {
+                        Log.e(TAG, "Timeout ao ligar ao PC ($pcIp:$port)", e)
+                        audioErrorToReport = "Sem resposta de $pcIp:$port. Verifique a firewall do PC ou o IP."
+                    }
                 }
             } catch (e: NoRouteToHostException) {
                 if (_isReceiving.value) {
                     Log.e(TAG, "Sem rota para o PC ($pcIp:$port)", e)
-                    _errorMessage.value = "$pcIp inacessível. Confirme se estão na mesma rede Wi-Fi."
+                    audioErrorToReport = "$pcIp inacessível. Confirme se estão na mesma rede Wi-Fi."
                 }
             } catch (e: UnknownHostException) {
                 if (_isReceiving.value) {
                     Log.e(TAG, "Host desconhecido ($pcIp)", e)
-                    _errorMessage.value = "Endereço IP inválido ou inacessível: $pcIp."
+                    audioErrorToReport = "Endereço IP inválido ou inacessível: $pcIp."
                 }
             } catch (e: Exception) {
                 if (_isReceiving.value) {
                     Log.e(TAG, "Erro ao ligar ao PC ($pcIp:$port)", e)
-                    _errorMessage.value = "Não foi possível ligar a $pcIp:$port (${e.localizedMessage ?: "erro de rede"})."
+                    audioErrorToReport = "Não foi possível ligar a $pcIp:$port (${e.localizedMessage ?: "erro de rede"})."
                 }
             } finally {
+                if (audioErrorToReport != null && _errorMessage.value == null) {
+                    _errorMessage.value = audioErrorToReport
+                }
                 _isConnecting.value = false
                 isTcpStreamingActive.set(false)
                 stopReceiver()
@@ -630,6 +783,7 @@ class AudioReceiverService : Service() {
         _isReceiving.value = false
         _isConnecting.value = false
         isTcpStreamingActive.set(false)
+        videoReceiver.stop()
 
         receiveJob?.cancel()
         playbackJob?.cancel()
@@ -704,6 +858,10 @@ class AudioReceiverService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        videoReceiver.destroy()
         stopReceiver()
         serviceScope.cancel()
         super.onDestroy()

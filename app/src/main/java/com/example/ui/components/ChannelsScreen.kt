@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -46,6 +47,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.example.audio.PcMediaMode
 import com.example.network.ChannelSource
 import com.example.network.DiscoveredChannel
 import com.example.ui.theme.JetBrainsMono
@@ -217,13 +219,20 @@ private fun ChannelListItem(
     onAddTargetChannel: ((String) -> Unit)?
 ) {
     val sourceLabel = when (channel.source) {
-        ChannelSource.PC -> "Computador"
+        ChannelSource.PC -> when (channel.mediaMode) {
+            PcMediaMode.AUDIO -> "Computador • Áudio"
+            PcMediaMode.AUDIO_VIDEO -> "Computador • Áudio + Vídeo"
+            PcMediaMode.VIDEO -> "Computador • Só Vídeo"
+        }
         ChannelSource.PC_MIC -> "Microfone no PC"
         ChannelSource.PHONE -> "Telemóvel"
     }
 
     val icon = when (channel.source) {
-        ChannelSource.PC -> Icons.Rounded.Computer
+        ChannelSource.PC -> when (channel.mediaMode) {
+            PcMediaMode.AUDIO -> Icons.Rounded.Computer
+            PcMediaMode.AUDIO_VIDEO, PcMediaMode.VIDEO -> Icons.Rounded.Videocam
+        }
         ChannelSource.PC_MIC -> Icons.Rounded.Mic
         ChannelSource.PHONE -> Icons.Rounded.Smartphone
     }

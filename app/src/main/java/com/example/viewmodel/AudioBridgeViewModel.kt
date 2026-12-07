@@ -3,9 +3,11 @@ package com.example.viewmodel
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioConstants
+import com.example.audio.PcMediaMode
 import com.example.network.ChannelSource
 import com.example.network.DiscoveredChannel
 import com.example.network.NsdDiscoveryManager
@@ -43,6 +45,8 @@ data class RecentConnection(
     val label: String,
     val type: RecentConnectionType,
     val port: Int = AudioConstants.DEFAULT_PORT,
+    val mediaMode: PcMediaMode = PcMediaMode.AUDIO,
+    val videoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -82,6 +86,10 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     val targetPort: StateFlow<String> = _targetPort.asStateFlow()
 
     private var pcPort: Int = AudioConstants.DEFAULT_PORT
+    private var pcVideoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT
+
+    private val _pcMediaMode = MutableStateFlow(PcMediaMode.AUDIO)
+    val pcMediaMode: StateFlow<PcMediaMode> = _pcMediaMode.asStateFlow()
 
     private val _localIp = MutableStateFlow("0.0.0.0")
     val localIp: StateFlow<String> = _localIp.asStateFlow()
@@ -130,6 +138,12 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     val isReceiverConnecting: StateFlow<Boolean> = AudioReceiverService.isConnecting
     val receiverPacketsCount: StateFlow<Int> = AudioReceiverService.totalReceivedCount
     val receiverError: StateFlow<String?> = AudioReceiverService.errorMessage
+
+    val isVideoReceiving: StateFlow<Boolean> = AudioReceiverService.isVideoReceiving
+    val videoWidth: StateFlow<Int> = AudioReceiverService.videoWidth
+    val videoHeight: StateFlow<Int> = AudioReceiverService.videoHeight
+    val videoFramesCount: StateFlow<Long> = AudioReceiverService.videoFramesCount
+    val activePcMediaMode: StateFlow<PcMediaMode> = AudioReceiverService.activePcMediaMode
 
     init {
         refreshLocalIp()
@@ -202,8 +216,17 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
             ChannelSource.PC -> {
                 setPcIp(channel.ip)
                 pcPort = channel.port
+                pcVideoPort = channel.videoPort
+                _pcMediaMode.value = channel.mediaMode
                 setReceiverSourceType(ReceiverSourceType.COMPUTER)
-                recordRecentConnection(channel.ip, channel.name, RecentConnectionType.PC_AUDIO, channel.port)
+                recordRecentConnection(
+                    ip = channel.ip,
+                    label = channel.name,
+                    type = RecentConnectionType.PC_AUDIO,
+                    port = channel.port,
+                    mediaMode = channel.mediaMode,
+                    videoPort = channel.videoPort
+                )
                 selectMode(AppMode.RECEIVER)
             }
             ChannelSource.PC_MIC -> {
@@ -227,6 +250,8 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
             RecentConnectionType.PC_AUDIO -> {
                 setPcIp(item.ip)
                 pcPort = item.port
+                pcVideoPort = item.videoPort
+                _pcMediaMode.value = item.mediaMode
                 setReceiverSourceType(ReceiverSourceType.COMPUTER)
                 selectMode(AppMode.RECEIVER)
             }
@@ -242,7 +267,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.SENDER)
             }
         }
-        recordRecentConnection(item.ip, item.label, item.type, item.port)
+        recordRecentConnection(item.ip, item.label, item.type, item.port, item.mediaMode, item.videoPort)
     }
 
     fun applyScannedQrTarget(target: ParsedQrTarget) {
@@ -295,6 +320,8 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     fun setPcIp(ip: String) {
         _pcIp.value = ip
         pcPort = AudioConstants.DEFAULT_PORT
+        pcVideoPort = AudioConstants.DEFAULT_VIDEO_PORT
+        _pcMediaMode.value = PcMediaMode.AUDIO
         prefs.edit().putString("pref_pc_ip", ip).apply()
     }
 
@@ -306,6 +333,14 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
 
     fun setReceiverVolume(vol: Float) {
         AudioReceiverService.setVolume(vol)
+    }
+
+    fun attachVideoSurface(surface: Surface?) {
+        AudioReceiverService.attachVideoSurface(surface)
+    }
+
+    fun detachVideoSurface(surface: Surface) {
+        AudioReceiverService.detachVideoSurface(surface)
     }
 
     fun toggleSenderMute() {
@@ -366,16 +401,22 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
         val isPcSource = _receiverSourceType.value == ReceiverSourceType.COMPUTER
         val port = if (isPcSource) pcPort else (_targetPort.value.toIntOrNull() ?: AudioConstants.DEFAULT_PORT)
         val cleanPcIp = _pcIp.value.trim()
+        val matchedPcChannel = if (isPcSource && NetworkUtils.isValidIpAddress(cleanPcIp)) {
+            discoveredChannels.value.firstOrNull { it.ip == cleanPcIp && it.source == ChannelSource.PC }
+        } else {
+            null
+        }
+        val resolvedMediaMode = matchedPcChannel?.mediaMode ?: _pcMediaMode.value
+        val resolvedVideoPort = matchedPcChannel?.videoPort ?: pcVideoPort
 
         if (isPcSource && NetworkUtils.isValidIpAddress(cleanPcIp)) {
-            val matched = discoveredChannels.value.firstOrNull {
-                it.ip == cleanPcIp && it.source == ChannelSource.PC
-            }
             recordRecentConnection(
                 ip = cleanPcIp,
-                label = matched?.name ?: "Computador",
+                label = matchedPcChannel?.name ?: "Computador",
                 type = RecentConnectionType.PC_AUDIO,
-                port = port
+                port = port,
+                mediaMode = resolvedMediaMode,
+                videoPort = resolvedVideoPort
             )
         }
 
@@ -384,6 +425,8 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
             putExtra(AudioConstants.EXTRA_LISTEN_PORT, port)
             if (isPcSource) {
                 putExtra(AudioConstants.EXTRA_PC_IP, cleanPcIp)
+                putExtra(AudioConstants.EXTRA_PC_MEDIA_MODE, resolvedMediaMode.name)
+                putExtra(AudioConstants.EXTRA_VIDEO_PORT, resolvedVideoPort)
             }
         }
         context.startForegroundService(intent)
@@ -406,7 +449,9 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
         ip: String,
         label: String,
         type: RecentConnectionType,
-        port: Int
+        port: Int,
+        mediaMode: PcMediaMode = PcMediaMode.AUDIO,
+        videoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT
     ) {
         val cleanIp = ip.trim()
         if (cleanIp.isEmpty() || cleanIp == "0.0.0.0" || cleanIp == "255.255.255.255") return
@@ -415,6 +460,8 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
             label = label.ifBlank { cleanIp },
             type = type,
             port = port,
+            mediaMode = mediaMode,
+            videoPort = videoPort,
             timestamp = System.currentTimeMillis()
         )
         val updated = buildList {
@@ -437,12 +484,17 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                     val type = runCatching {
                         RecentConnectionType.valueOf(obj.optString("type"))
                     }.getOrNull() ?: RecentConnectionType.PHONE_TARGET
+                    val mediaMode = runCatching {
+                        PcMediaMode.valueOf(obj.optString("mediaMode", PcMediaMode.AUDIO.name))
+                    }.getOrNull() ?: PcMediaMode.AUDIO
                     add(
                         RecentConnection(
                             ip = ip,
                             label = obj.optString("label", ip),
                             type = type,
                             port = obj.optInt("port", AudioConstants.DEFAULT_PORT),
+                            mediaMode = mediaMode,
+                            videoPort = obj.optInt("videoPort", AudioConstants.DEFAULT_VIDEO_PORT),
                             timestamp = obj.optLong("timestamp", 0L)
                         )
                     )
@@ -462,6 +514,8 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                     put("label", item.label)
                     put("type", item.type.name)
                     put("port", item.port)
+                    put("mediaMode", item.mediaMode.name)
+                    put("videoPort", item.videoPort)
                     put("timestamp", item.timestamp)
                 }
             )

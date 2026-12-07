@@ -3,6 +3,7 @@ package com.example.ui.components
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.view.Surface
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -54,6 +55,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.audio.PcMediaMode
 import com.example.ui.theme.JetBrainsMono
 import com.example.utils.NetworkUtils
 import com.example.viewmodel.ReceiverSourceType
@@ -71,6 +73,13 @@ fun ReceiverScreen(
     isPublicMode: Boolean,
     channelName: String,
     isAnnouncing: Boolean,
+    isVideoReceiving: Boolean = false,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
+    videoFramesCount: Long = 0L,
+    activePcMediaMode: PcMediaMode = PcMediaMode.AUDIO,
+    onAttachVideoSurface: (Surface?) -> Unit = {},
+    onDetachVideoSurface: (Surface) -> Unit = {},
     onReceiverSourceChange: (ReceiverSourceType) -> Unit,
     onPcIpChange: (String) -> Unit,
     onVolumeChange: (Float) -> Unit,
@@ -84,10 +93,13 @@ fun ReceiverScreen(
     val isComputerMode = receiverSourceType == ReceiverSourceType.COMPUTER
     val isValidPcIp = NetworkUtils.isValidIpAddress(pcIp)
     val isActionEnabled = isReceiving || !isComputerMode || isValidPcIp
-    val isActuallyReceiving = isReceiving && packetsCount > 0
+    val isActuallyReceiving = isReceiving && (packetsCount > 0 || videoFramesCount > 0 || isVideoReceiving)
+    val showVideoPreview = isComputerMode && isReceiving && (isVideoReceiving || activePcMediaMode != PcMediaMode.AUDIO)
+    val hasAudioStream = !isComputerMode || activePcMediaMode != PcMediaMode.VIDEO
     var showQrDialog by remember { mutableStateOf(false) }
+    var isVideoFullscreen by remember { mutableStateOf(false) }
 
-    val isMuted = volume <= 0.001f
+    val isMuted = hasAudioStream && volume <= 0.001f
 
     val statusColor by animateColorAsState(
         targetValue = when {
@@ -102,10 +114,16 @@ fun ReceiverScreen(
 
     val statusText = when {
         isActuallyReceiving && isMuted -> "Som silenciado (volume a 0%)"
+        isActuallyReceiving && isComputerMode && isVideoReceiving && activePcMediaMode == PcMediaMode.VIDEO ->
+            "A receber vídeo do PC"
+        isActuallyReceiving && isComputerMode && isVideoReceiving ->
+            "A receber vídeo e áudio"
         isActuallyReceiving && isComputerMode -> "A receber do PC"
         isActuallyReceiving -> "A receber áudio"
         isConnecting -> "A ligar ao computador..."
-        isReceiving && isComputerMode -> "Aguardar áudio do PC"
+        isReceiving && isComputerMode && activePcMediaMode == PcMediaMode.VIDEO ->
+            "Aguardar vídeo do PC"
+        isReceiving && isComputerMode -> "Aguardar transmissão do PC"
         isReceiving && isAnnouncing -> "Visível na rede"
         isReceiving -> "À espera de emissor"
         errorMessage != null -> "Erro de ligação"
@@ -133,6 +151,22 @@ fun ReceiverScreen(
             channelName = channelName,
             onDismiss = { showQrDialog = false }
         )
+    }
+
+    if (isVideoFullscreen && showVideoPreview) {
+        FullscreenVideoDialog(
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            hasAudio = hasAudioStream,
+            volume = volume,
+            onToggleMute = { onVolumeChange(if (volume > 0f) 0f else 1f) },
+            onStopClick = onStopClick,
+            onAttachSurface = onAttachVideoSurface,
+            onDetachSurface = onDetachVideoSurface,
+            onDismiss = { isVideoFullscreen = false }
+        )
+    } else if (isVideoFullscreen && !showVideoPreview) {
+        isVideoFullscreen = false
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -188,7 +222,21 @@ fun ReceiverScreen(
                                 )
                             }
 
-                            VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
+                            AnimatedVisibility(visible = showVideoPreview) {
+                                PcVideoPreviewCard(
+                                    videoWidth = videoWidth,
+                                    videoHeight = videoHeight,
+                                    videoFramesCount = videoFramesCount,
+                                    isFullscreen = isVideoFullscreen,
+                                    onAttachSurface = onAttachVideoSurface,
+                                    onDetachSurface = onDetachVideoSurface,
+                                    onEnterFullscreen = { isVideoFullscreen = true }
+                                )
+                            }
+
+                            AnimatedVisibility(visible = hasAudioStream) {
+                                VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
+                            }
 
                             if (!isComputerMode) {
                                 VisibilityCard(
@@ -244,6 +292,18 @@ fun ReceiverScreen(
                             )
                         }
 
+                        AnimatedVisibility(visible = showVideoPreview) {
+                            PcVideoPreviewCard(
+                                videoWidth = videoWidth,
+                                videoHeight = videoHeight,
+                                videoFramesCount = videoFramesCount,
+                                isFullscreen = isVideoFullscreen,
+                                onAttachSurface = onAttachVideoSurface,
+                                onDetachSurface = onDetachVideoSurface,
+                                onEnterFullscreen = { isVideoFullscreen = true }
+                            )
+                        }
+
                         StudioActionButton(
                             isActive = isReceiving,
                             isEnabled = isActionEnabled,
@@ -259,7 +319,9 @@ fun ReceiverScreen(
                             errorMessage = errorMessage
                         )
 
-                        VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
+                        AnimatedVisibility(visible = hasAudioStream) {
+                            VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
+                        }
 
                         if (!isComputerMode) {
                             VisibilityCard(

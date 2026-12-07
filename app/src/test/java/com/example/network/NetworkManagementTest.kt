@@ -3,6 +3,7 @@ package com.example.network
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.example.audio.AudioConstants
+import com.example.audio.PcMediaMode
 import com.example.service.AudioSourceType
 import com.example.utils.NetworkUtils
 import com.example.utils.QrCodeUtils
@@ -67,6 +68,23 @@ class NetworkManagementTest {
         assertEquals(5002, micChannel?.port)
         assertEquals(ChannelSource.PC_MIC, micChannel?.source)
 
+        val avChannel = NsdDiscoveryManager.parseBeaconMessage(
+            message = "AUDIOBRIDGE_PC|Ubuntu-PC|5000|AUDIO_VIDEO|5002",
+            senderIp = "192.168.1.40"
+        )
+        assertNotNull(avChannel)
+        assertEquals(PcMediaMode.AUDIO_VIDEO, avChannel?.mediaMode)
+        assertEquals(5000, avChannel?.port)
+        assertEquals(5002, avChannel?.videoPort)
+
+        val videoOnlyChannel = NsdDiscoveryManager.parseBeaconMessage(
+            message = "AUDIOBRIDGE_PC|Win-PC|5000|VIDEO|5010",
+            senderIp = "192.168.1.41"
+        )
+        assertNotNull(videoOnlyChannel)
+        assertEquals(PcMediaMode.VIDEO, videoOnlyChannel?.mediaMode)
+        assertEquals(5010, videoOnlyChannel?.videoPort)
+
         assertNull(NsdDiscoveryManager.parseBeaconMessage("AUDIOBRIDGE_PC|Local|5000", "127.0.0.1"))
         assertNull(NsdDiscoveryManager.parseBeaconMessage("OTHER_SERVICE|PC|5000", "192.168.1.22"))
     }
@@ -114,16 +132,41 @@ class NetworkManagementTest {
         assertEquals(AudioSourceType.MICROPHONE, vm.audioSourceType.value)
         assertEquals("192.168.1.60", vm.targetIp.value)
 
+        // Seleccionar canal PC com Áudio + Vídeo preserva mediaMode e videoPort
+        vm.selectDiscoveredChannel(
+            DiscoveredChannel(
+                name = "MediaPC",
+                ip = "192.168.1.70",
+                port = 5000,
+                source = ChannelSource.PC,
+                mediaMode = PcMediaMode.AUDIO_VIDEO,
+                videoPort = 5002
+            )
+        )
+        assertEquals(AppMode.RECEIVER, vm.selectedMode.value)
+        assertEquals(PcMediaMode.AUDIO_VIDEO, vm.pcMediaMode.value)
+
         // Adicionar múltiplos receptores em simultâneo evita duplicados
         vm.setTargetIp("192.168.1.10")
         vm.addTargetIp("192.168.1.11")
         vm.addTargetIp("192.168.1.10")
         assertEquals("192.168.1.10, 192.168.1.11", vm.targetIp.value)
 
-        // Verificar histórico de recentes (Workstation e LinuxPC)
-        assertEquals(2, vm.recentConnections.value.size)
-        assertEquals("192.168.1.60", vm.recentConnections.value[0].ip)
-        assertEquals("192.168.1.50", vm.recentConnections.value[1].ip)
+        // Verificar histórico de recentes (MediaPC, LinuxPC e Workstation)
+        assertEquals(3, vm.recentConnections.value.size)
+        assertEquals("192.168.1.70", vm.recentConnections.value[0].ip)
+        assertEquals(PcMediaMode.AUDIO_VIDEO, vm.recentConnections.value[0].mediaMode)
+        assertEquals(5002, vm.recentConnections.value[0].videoPort)
+        assertEquals("192.168.1.60", vm.recentConnections.value[1].ip)
+        assertEquals("192.168.1.50", vm.recentConnections.value[2].ip)
+
+        // Mudar modo e restaurar recente com vídeo restaura pcMediaMode
+        val mediaPcRecent = vm.recentConnections.value[0]
+        val workstationRecent = vm.recentConnections.value[2]
+        vm.applyRecentConnection(workstationRecent)
+        assertEquals(PcMediaMode.AUDIO, vm.pcMediaMode.value)
+        vm.applyRecentConnection(mediaPcRecent)
+        assertEquals(PcMediaMode.AUDIO_VIDEO, vm.pcMediaMode.value)
 
         vm.clearRecentConnections(RecentConnectionType.entries.toSet())
         assertTrue(vm.recentConnections.value.isEmpty())

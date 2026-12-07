@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.audio.PcMediaMode
 import com.example.ui.theme.JetBrainsMono
 import com.example.viewmodel.RecentConnection
 import com.example.viewmodel.RecentConnectionType
@@ -204,13 +206,20 @@ private fun RecentListItem(
     onRemove: (RecentConnection) -> Unit
 ) {
     val typeLabel = when (item.type) {
-        RecentConnectionType.PC_AUDIO -> "Som do PC"
+        RecentConnectionType.PC_AUDIO -> when (item.mediaMode) {
+            PcMediaMode.AUDIO -> "Som do PC"
+            PcMediaMode.AUDIO_VIDEO -> "PC (Áudio + Vídeo)"
+            PcMediaMode.VIDEO -> "Vídeo do PC"
+        }
         RecentConnectionType.PC_MIC -> "Microfone no PC"
         RecentConnectionType.PHONE_TARGET -> "Receptor"
     }
 
     val icon = when (item.type) {
-        RecentConnectionType.PC_AUDIO -> Icons.Rounded.Computer
+        RecentConnectionType.PC_AUDIO -> when (item.mediaMode) {
+            PcMediaMode.AUDIO -> Icons.Rounded.Computer
+            PcMediaMode.AUDIO_VIDEO, PcMediaMode.VIDEO -> Icons.Rounded.Videocam
+        }
         RecentConnectionType.PC_MIC -> Icons.Rounded.Mic
         RecentConnectionType.PHONE_TARGET -> Icons.Rounded.Smartphone
     }

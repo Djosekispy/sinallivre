@@ -19,7 +19,11 @@ object AudioConstants {
     const val PACKET_SIZE_BYTES = HEADER_SIZE_BYTES + PAYLOAD_SIZE_BYTES // 3536 bytes
 
     const val DEFAULT_PORT = 5000
+    const val DEFAULT_VIDEO_PORT = 5002
     const val DISCOVERY_BEACON_PORT = 5001
+
+    const val VIDEO_MAGIC_H264 = 0x41424834 // "ABH4"
+    const val VIDEO_MAGIC_JPEG = 0x41424A50 // "ABJP"
 
     // Jitter Buffer (60ms a 100ms de buffer inicial = 3 a 5 pacotes)
     const val INITIAL_BUFFER_PACKETS = 4
@@ -40,5 +44,13 @@ object AudioConstants {
     const val EXTRA_LISTEN_PORT = "extra_listen_port"
     const val EXTRA_AUDIO_SOURCE = "extra_audio_source"
     const val EXTRA_PC_IP = "extra_pc_ip"
+    const val EXTRA_PC_MEDIA_MODE = "extra_pc_media_mode"
+    const val EXTRA_VIDEO_PORT = "extra_video_port"
     const val EXTRA_TILE_AUTO_START = "extra_tile_auto_start"
+}
+
+enum class PcMediaMode {
+    AUDIO,
+    AUDIO_VIDEO,
+    VIDEO
 }

@@ -2,17 +2,22 @@
 .SYNOPSIS
     AudioBridge Windows Native — Icone discreto na barra de tarefas (Tray Icon) sem instalacoes.
 .DESCRIPTION
-    Usa apenas PowerShell, WinForms e WASAPI/WinMM nativos do Windows 10/11:
-      - PC -> Telemoveis (Som do PC via TCP para 1 ou varios telemoveis + descoberta em Canais)
+    Usa apenas PowerShell, WinForms, GDI+ e WASAPI/WinMM nativos do Windows 10/11:
+      - PC -> Telemoveis (So Audio, Audio + Video do Ecra, ou So Video do Ecra)
       - Telemovel -> PC (Microfone sem fios recebido por UDP e reproduzido na saida seleccionada)
 .EXAMPLE
     .\AudioBridgeWin.ps1
+    .\AudioBridgeWin.ps1 -Content audio_video
+    .\AudioBridgeWin.ps1 -Content video
     .\AudioBridgeWin.ps1 -NoTray
     .\AudioBridgeWin.ps1 -Connect "192.168.1.45,192.168.1.46"
 #>
 param(
     [string]$Connect = "",
     [int]$Port = 5000,
+    [int]$VideoPort = 5002,
+    [ValidateSet("audio", "audio_video", "video")]
+    [string]$Content = "audio",
     [string]$Name = $env:COMPUTERNAME,
     [switch]$NoTray,
     [switch]$MicMode
@@ -26,6 +31,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -42,6 +49,13 @@ namespace AudioBridgeWin
         PhoneMicToPc = 1
     }
 
+    public enum PcContentMode
+    {
+        AudioOnly = 0,
+        AudioAndVideo = 1,
+        VideoOnly = 2
+    }
+
     internal static class NativeWindowHelper
     {
         [DllImport("kernel32.dll")]
@@ -49,6 +63,14 @@ namespace AudioBridgeWin
 
         [DllImport("user32.dll")]
         private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        public static void EnableDpiAwareness()
+        {
+            try { SetProcessDPIAware(); } catch { }
+        }
 
         public static void HideConsole()
         {
@@ -382,20 +404,43 @@ namespace AudioBridgeWin
         private readonly object _stateLock = new object();
         private volatile bool _running = false;
         private ClientManager _manager = new ClientManager();
+        private ClientManager _videoManager = new ClientManager();
         private TcpListener _listener;
+        private TcpListener _videoListener;
+        private Process _ffmpegProcess;
         private UdpClient _micUdp;
         private readonly List<Thread> _workerThreads = new List<Thread>();
+        private readonly object _videoHeaderLock = new object();
+        private byte[] _latestSps;
+        private byte[] _latestPps;
 
         public BridgeMode Mode = BridgeMode.PcToPhones;
+        public PcContentMode ContentMode = PcContentMode.AudioOnly;
         public string ConnectTargets = ""; // IPs separados por virgula (Push) ou vazio (Servidor)
         public int Port = 5000;
+        public int VideoPort = 5002;
         public string PcName = Environment.MachineName;
+        public string ScriptDirectory = "";
         public int OutputDeviceId = WinMmAudioOut.WAVE_MAPPER;
 
         public event Action StateChanged;
 
         public bool IsRunning { get { return _running; } }
-        public int ConnectedClients { get { return _manager.ClientCount; } }
+        public int ConnectedClients { get { return Math.Max(_manager.ClientCount, _videoManager.ClientCount); } }
+
+        public string GetBeaconMediaTag()
+        {
+            if (ContentMode == PcContentMode.AudioAndVideo) return "AUDIO_VIDEO";
+            if (ContentMode == PcContentMode.VideoOnly) return "VIDEO";
+            return "AUDIO";
+        }
+
+        public string GetContentLabel()
+        {
+            if (ContentMode == PcContentMode.AudioAndVideo) return "Audio + Video";
+            if (ContentMode == PcContentMode.VideoOnly) return "So Video";
+            return "So Audio";
+        }
 
         public static List<string> GetLocalIPv4Addresses()
         {
@@ -441,25 +486,48 @@ namespace AudioBridgeWin
                 if (_running) return;
                 _running = true;
                 _manager = new ClientManager();
+                _videoManager = new ClientManager();
+                lock (_videoHeaderLock)
+                {
+                    _latestSps = null;
+                    _latestPps = null;
+                }
                 _workerThreads.Clear();
 
                 if (Mode == BridgeMode.PcToPhones)
                 {
+                    bool wantAudio = (ContentMode == PcContentMode.AudioOnly || ContentMode == PcContentMode.AudioAndVideo);
+                    bool wantVideo = (ContentMode == PcContentMode.AudioAndVideo || ContentMode == PcContentMode.VideoOnly);
                     List<string> pushTargets = ParseTargets(ConnectTargets);
-                    if (pushTargets.Count > 0)
+
+                    if (wantAudio)
                     {
-                        for (int i = 0; i < pushTargets.Count; i++)
+                        if (pushTargets.Count > 0)
                         {
-                            string ip = pushTargets[i];
-                            StartWorker(delegate() { RunPushClient(ip, Port, _manager); }, ApartmentState.MTA);
+                            for (int i = 0; i < pushTargets.Count; i++)
+                            {
+                                string ip = pushTargets[i];
+                                StartWorker(delegate() { RunPushClient(ip, Port, _manager); }, ApartmentState.MTA);
+                            }
                         }
+                        else
+                        {
+                            StartWorker(delegate() { RunTcpServer(Port, _manager); }, ApartmentState.MTA);
+                        }
+                        StartWorker(delegate() { CaptureLoopInternal(_manager); }, ApartmentState.MTA);
                     }
-                    else
+
+                    if (wantVideo)
                     {
-                        StartWorker(delegate() { RunTcpServer(Port, _manager); }, ApartmentState.MTA);
-                        StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC|" + PcName + "|" + Port); }, ApartmentState.MTA);
+                        StartWorker(delegate() { RunVideoTcpServer(VideoPort, _videoManager); }, ApartmentState.MTA);
+                        StartWorker(delegate() { VideoCaptureLoop(_videoManager); }, ApartmentState.MTA);
                     }
-                    StartWorker(delegate() { CaptureLoopInternal(_manager); }, ApartmentState.MTA);
+
+                    if (pushTargets.Count == 0)
+                    {
+                        string beacon = "AUDIOBRIDGE_PC|" + PcName + "|" + Port + "|" + GetBeaconMediaTag() + "|" + VideoPort;
+                        StartWorker(delegate() { RunBeaconLoop(beacon); }, ApartmentState.MTA);
+                    }
                 }
                 else
                 {
@@ -477,7 +545,14 @@ namespace AudioBridgeWin
                 if (!_running) return;
                 _running = false;
                 if (_listener != null) { try { _listener.Stop(); } catch { } _listener = null; }
+                if (_videoListener != null) { try { _videoListener.Stop(); } catch { } _videoListener = null; }
                 if (_micUdp != null) { try { _micUdp.Close(); } catch { } _micUdp = null; }
+                if (_ffmpegProcess != null)
+                {
+                    try { if (!_ffmpegProcess.HasExited) _ffmpegProcess.Kill(); } catch { }
+                    try { _ffmpegProcess.Dispose(); } catch { }
+                    _ffmpegProcess = null;
+                }
             }
             for (int i = 0; i < _workerThreads.Count; i++)
             {
@@ -608,6 +683,321 @@ namespace AudioBridgeWin
                 }
 
                 for (int i = 0; i < 20 && _running; i++) Thread.Sleep(100);
+            }
+        }
+
+        private void RunVideoTcpServer(int videoPort, ClientManager videoManager)
+        {
+            try
+            {
+                _videoListener = new TcpListener(IPAddress.Any, videoPort);
+                _videoListener.Start();
+                Console.WriteLine("[OK] Servidor de video TCP activo na porta " + videoPort);
+                while (_running)
+                {
+                    if (!_videoListener.Pending())
+                    {
+                        Thread.Sleep(30);
+                        continue;
+                    }
+                    TcpClient client = _videoListener.AcceptTcpClient();
+                    StartWorker(delegate() { HandleConnectedVideoClient(client, videoManager); }, ApartmentState.MTA);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_running) Console.WriteLine("[!] Erro TCP video: " + ex.Message);
+            }
+        }
+
+        private void HandleConnectedVideoClient(TcpClient client, ClientManager videoManager)
+        {
+            string remote = "Telemovel";
+            try { remote = client.Client.RemoteEndPoint.ToString(); } catch { }
+            Console.WriteLine("[+] Telemovel ligado (video): " + remote);
+            Queue<byte[]> queue = videoManager.AddClient();
+
+            byte[] spsCopy = null;
+            byte[] ppsCopy = null;
+            lock (_videoHeaderLock)
+            {
+                spsCopy = _latestSps;
+                ppsCopy = _latestPps;
+            }
+            lock (queue)
+            {
+                if (spsCopy != null) queue.Enqueue(BuildVideoFramePacket("ABH4", spsCopy));
+                if (ppsCopy != null) queue.Enqueue(BuildVideoFramePacket("ABH4", ppsCopy));
+            }
+            NotifyState();
+
+            try
+            {
+                client.NoDelay = true;
+                client.SendBufferSize = 262144;
+                NetworkStream stream = client.GetStream();
+                stream.WriteTimeout = 3000;
+                while (_running && client.Connected)
+                {
+                    byte[] packet = null;
+                    lock (queue)
+                    {
+                        while (queue.Count == 0 && _running) Monitor.Wait(queue, 200);
+                        if (queue.Count > 0) packet = queue.Dequeue();
+                    }
+                    if (packet != null) stream.Write(packet, 0, packet.Length);
+                }
+            }
+            catch { }
+            finally
+            {
+                videoManager.RemoveClient(queue);
+                try { client.Close(); } catch { }
+                Console.WriteLine("[-] Telemovel desligado (video): " + remote);
+                NotifyState();
+            }
+        }
+
+        private static byte[] BuildVideoFramePacket(string magic, byte[] payload)
+        {
+            byte[] packet = new byte[8 + payload.Length];
+            packet[0] = (byte)magic[0];
+            packet[1] = (byte)magic[1];
+            packet[2] = (byte)magic[2];
+            packet[3] = (byte)magic[3];
+            int len = payload.Length;
+            packet[4] = (byte)((len >> 24) & 0xFF);
+            packet[5] = (byte)((len >> 16) & 0xFF);
+            packet[6] = (byte)((len >> 8) & 0xFF);
+            packet[7] = (byte)(len & 0xFF);
+            Buffer.BlockCopy(payload, 0, packet, 8, payload.Length);
+            return packet;
+        }
+
+        private string FindFfmpegExecutable()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(ScriptDirectory))
+                {
+                    string local = Path.Combine(ScriptDirectory, "ffmpeg.exe");
+                    if (File.Exists(local)) return local;
+                }
+                string cwdLocal = Path.Combine(Directory.GetCurrentDirectory(), "ffmpeg.exe");
+                if (File.Exists(cwdLocal)) return cwdLocal;
+
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                string[] dirs = pathEnv.Split(';');
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string d = dirs[i].Trim();
+                    if (d.Length == 0) continue;
+                    string candidate = Path.Combine(d, "ffmpeg.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private void VideoCaptureLoop(ClientManager videoManager)
+        {
+            string ffmpegPath = FindFfmpegExecutable();
+            if (ffmpegPath != null)
+            {
+                try
+                {
+                    RunFfmpegScreenCapture(ffmpegPath, videoManager);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    if (_running) Console.WriteLine("[!] ffmpeg falhou (" + ex.Message + "), a usar modo GDI+ nativo.");
+                }
+            }
+            RunGdiScreenCapture(videoManager);
+        }
+
+        private static int FindStartCode(byte[] buf, int length, int offset, out int prefixLen)
+        {
+            prefixLen = 0;
+            for (int i = offset; i <= length - 3; i++)
+            {
+                if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+                {
+                    if (i > offset && buf[i - 1] == 0)
+                    {
+                        prefixLen = 4;
+                        return i - 1;
+                    }
+                    prefixLen = 3;
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private void RunFfmpegScreenCapture(string ffmpegPath, ClientManager videoManager)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = ffmpegPath,
+                Arguments = "-nostdin -loglevel error -f gdigrab -framerate 24 -i desktop -an -vf \"scale='min(1280,iw)':-2\" -c:v libx264 -preset ultrafast -tune zerolatency -profile:v baseline -pix_fmt yuv420p -g 24 -keyint_min 24 -sc_threshold 0 -b:v 2200k -maxrate 2600k -bufsize 1100k -x264-params repeat-headers=1 -f h264 pipe:1",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            Process proc = Process.Start(psi);
+            _ffmpegProcess = proc;
+            Console.WriteLine("[OK] Captura de ecra H.264 activa (ffmpeg gdigrab)");
+
+            Stream stdout = proc.StandardOutput.BaseStream;
+            byte[] readBuf = new byte[65536];
+            byte[] acc = new byte[512 * 1024];
+            int accLen = 0;
+
+            try
+            {
+                while (_running && !proc.HasExited)
+                {
+                    int n = stdout.Read(readBuf, 0, readBuf.Length);
+                    if (n <= 0) break;
+
+                    if (accLen + n > acc.Length)
+                    {
+                        byte[] bigger = new byte[Math.Max(acc.Length * 2, accLen + n)];
+                        Buffer.BlockCopy(acc, 0, bigger, 0, accLen);
+                        acc = bigger;
+                    }
+                    Buffer.BlockCopy(readBuf, 0, acc, accLen, n);
+                    accLen += n;
+
+                    int firstPrefix;
+                    int firstPos = FindStartCode(acc, accLen, 0, out firstPrefix);
+                    if (firstPos < 0)
+                    {
+                        if (accLen > 4)
+                        {
+                            Buffer.BlockCopy(acc, accLen - 4, acc, 0, 4);
+                            accLen = 4;
+                        }
+                        continue;
+                    }
+                    if (firstPos > 0)
+                    {
+                        Buffer.BlockCopy(acc, firstPos, acc, 0, accLen - firstPos);
+                        accLen -= firstPos;
+                    }
+
+                    while (accLen >= 4)
+                    {
+                        int curPrefix = (acc[0] == 0 && acc[1] == 0 && acc[2] == 0 && acc[3] == 1) ? 4 : 3;
+                        int nextPrefix;
+                        int nextPos = FindStartCode(acc, accLen, curPrefix, out nextPrefix);
+                        if (nextPos < 0) break;
+
+                        int nalBodyLen = nextPos - curPrefix;
+                        if (nalBodyLen > 0)
+                        {
+                            byte[] nalPacket = new byte[4 + nalBodyLen];
+                            nalPacket[0] = 0;
+                            nalPacket[1] = 0;
+                            nalPacket[2] = 0;
+                            nalPacket[3] = 1;
+                            Buffer.BlockCopy(acc, curPrefix, nalPacket, 4, nalBodyLen);
+
+                            int nalType = acc[curPrefix] & 0x1F;
+                            if (nalType == 7) { lock (_videoHeaderLock) { _latestSps = nalPacket; } }
+                            else if (nalType == 8) { lock (_videoHeaderLock) { _latestPps = nalPacket; } }
+
+                            videoManager.Broadcast(BuildVideoFramePacket("ABH4", nalPacket));
+                        }
+
+                        Buffer.BlockCopy(acc, nextPos, acc, 0, accLen - nextPos);
+                        accLen -= nextPos;
+                    }
+                }
+            }
+            finally
+            {
+                try { if (!proc.HasExited) proc.Kill(); } catch { }
+                try { proc.Dispose(); } catch { }
+                if (_ffmpegProcess == proc) _ffmpegProcess = null;
+            }
+        }
+
+        private static ImageCodecInfo GetJpegEncoder()
+        {
+            ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+            for (int i = 0; i < codecs.Length; i++)
+            {
+                if (codecs[i].MimeType == "image/jpeg") return codecs[i];
+            }
+            return null;
+        }
+
+        private void RunGdiScreenCapture(ClientManager videoManager)
+        {
+            ImageCodecInfo jpegCodec = GetJpegEncoder();
+            if (jpegCodec == null) return;
+
+            EncoderParameters encParams = new EncoderParameters(1);
+            encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 62L);
+
+            Console.WriteLine("[OK] Captura de ecra nativa GDI+ activa (JPEG ~18 fps)");
+            Stopwatch sw = new Stopwatch();
+            MemoryStream ms = new MemoryStream(131072);
+
+            try
+            {
+                while (_running)
+                {
+                    sw.Restart();
+                    if (videoManager.ClientCount > 0)
+                    {
+                        Rectangle bounds = Screen.PrimaryScreen.Bounds;
+                        int srcW = Math.Max(1, bounds.Width);
+                        int srcH = Math.Max(1, bounds.Height);
+                        int dstW = Math.Min(960, srcW);
+                        int dstH = Math.Max(1, (int)Math.Round((double)srcH * dstW / srcW));
+
+                        using (var screenBmp = new Bitmap(srcW, srcH, PixelFormat.Format24bppRgb))
+                        using (var gScreen = Graphics.FromImage(screenBmp))
+                        {
+                            gScreen.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+
+                            ms.SetLength(0);
+                            if (dstW == srcW && dstH == srcH)
+                            {
+                                screenBmp.Save(ms, jpegCodec, encParams);
+                            }
+                            else
+                            {
+                                using (var scaledBmp = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                                using (var gScaled = Graphics.FromImage(scaledBmp))
+                                {
+                                    gScaled.InterpolationMode = InterpolationMode.Bilinear;
+                                    gScaled.DrawImage(screenBmp, 0, 0, dstW, dstH);
+                                    scaledBmp.Save(ms, jpegCodec, encParams);
+                                }
+                            }
+                            videoManager.Broadcast(BuildVideoFramePacket("ABJP", ms.ToArray()));
+                        }
+                    }
+
+                    int sleepMs = 55 - (int)sw.ElapsedMilliseconds;
+                    if (sleepMs > 0) Thread.Sleep(sleepMs);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_running) Console.WriteLine("[!] Erro na captura GDI+ de ecra: " + ex.Message);
+            }
+            finally
+            {
+                ms.Dispose();
+                encParams.Dispose();
             }
         }
 
@@ -946,6 +1336,10 @@ namespace AudioBridgeWin
         private readonly ToolStripMenuItem _toggleItem;
         private readonly ToolStripMenuItem _modePcToPhonesItem;
         private readonly ToolStripMenuItem _modePhoneMicItem;
+        private readonly ToolStripMenuItem _contentMenuItem;
+        private readonly ToolStripMenuItem _contentAudioItem;
+        private readonly ToolStripMenuItem _contentAudioVideoItem;
+        private readonly ToolStripMenuItem _contentVideoItem;
         private readonly ToolStripMenuItem _targetsItem;
         private readonly ToolStripMenuItem _outputMenuItem;
         private readonly SynchronizationContext _uiSync;
@@ -978,7 +1372,7 @@ namespace AudioBridgeWin
                 else _engine.Start();
             };
 
-            _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis (Som do PC)");
+            _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis (Transmitir)");
             _modePcToPhonesItem.Click += delegate { SwitchMode(BridgeMode.PcToPhones); };
 
             _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC (Microfone)");
@@ -987,6 +1381,20 @@ namespace AudioBridgeWin
             var modeMenu = new ToolStripMenuItem("Modo");
             modeMenu.DropDownItems.Add(_modePcToPhonesItem);
             modeMenu.DropDownItems.Add(_modePhoneMicItem);
+
+            _contentAudioItem = new ToolStripMenuItem("So Audio");
+            _contentAudioItem.Click += delegate { SwitchContentMode(PcContentMode.AudioOnly); };
+
+            _contentAudioVideoItem = new ToolStripMenuItem("Audio + Video (Ecra)");
+            _contentAudioVideoItem.Click += delegate { SwitchContentMode(PcContentMode.AudioAndVideo); };
+
+            _contentVideoItem = new ToolStripMenuItem("So Video (Ecra)");
+            _contentVideoItem.Click += delegate { SwitchContentMode(PcContentMode.VideoOnly); };
+
+            _contentMenuItem = new ToolStripMenuItem("Conteudo (PC -> Telemovel)");
+            _contentMenuItem.DropDownItems.Add(_contentAudioItem);
+            _contentMenuItem.DropDownItems.Add(_contentAudioVideoItem);
+            _contentMenuItem.DropDownItems.Add(_contentVideoItem);
 
             _targetsItem = new ToolStripMenuItem("Enviar para IPs especificos...");
             _targetsItem.Click += delegate { PromptTargetsDialog(); };
@@ -1010,6 +1418,7 @@ namespace AudioBridgeWin
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(_toggleItem);
             _menu.Items.Add(modeMenu);
+            _menu.Items.Add(_contentMenuItem);
             _menu.Items.Add(_targetsItem);
             _menu.Items.Add(_outputMenuItem);
             _menu.Items.Add(new ToolStripSeparator());
@@ -1048,6 +1457,17 @@ namespace AudioBridgeWin
             bool wasRunning = _engine.IsRunning;
             _engine.Stop();
             _engine.Mode = newMode;
+            if (wasRunning) _engine.Start();
+            UpdateUi();
+        }
+
+        private void SwitchContentMode(PcContentMode newContent)
+        {
+            if (_engine.ContentMode == newContent && _engine.Mode == BridgeMode.PcToPhones) return;
+            bool wasRunning = _engine.IsRunning;
+            _engine.Stop();
+            _engine.Mode = BridgeMode.PcToPhones;
+            _engine.ContentMode = newContent;
             if (wasRunning) _engine.Start();
             UpdateUi();
         }
@@ -1133,10 +1553,14 @@ namespace AudioBridgeWin
             _toggleItem.Text = running ? "Parar transmissao" : "Iniciar transmissao";
             _modePcToPhonesItem.Checked = (_engine.Mode == BridgeMode.PcToPhones);
             _modePhoneMicItem.Checked = (_engine.Mode == BridgeMode.PhoneMicToPc);
-            _targetsItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones);
+            _contentMenuItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones);
+            _contentAudioItem.Checked = (_engine.ContentMode == PcContentMode.AudioOnly);
+            _contentAudioVideoItem.Checked = (_engine.ContentMode == PcContentMode.AudioAndVideo);
+            _contentVideoItem.Checked = (_engine.ContentMode == PcContentMode.VideoOnly);
+            _targetsItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones && _engine.ContentMode == PcContentMode.AudioOnly);
             _outputMenuItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc);
 
-            string modeStr = (_engine.Mode == BridgeMode.PcToPhones) ? "Som do PC" : "Microfone do Telemovel";
+            string modeStr = (_engine.Mode == BridgeMode.PcToPhones) ? _engine.GetContentLabel() : "Microfone do Telemovel";
             string statusStr;
             if (!running)
             {
@@ -1145,7 +1569,7 @@ namespace AudioBridgeWin
             else if (_engine.Mode == BridgeMode.PcToPhones)
             {
                 int c = _engine.ConnectedClients;
-                statusStr = "Activo (" + c + " ligado" + (c == 1 ? "" : "s") + ")";
+                statusStr = "Activo - " + modeStr + " (" + c + " ligado" + (c == 1 ? "" : "s") + ")";
             }
             else
             {
@@ -1153,7 +1577,8 @@ namespace AudioBridgeWin
             }
 
             _statusItem.Text = statusStr;
-            _notifyIcon.Text = "AudioBridge: " + statusStr;
+            string trayText = "AudioBridge: " + statusStr;
+            _notifyIcon.Text = (trayText.Length > 63) ? trayText.Substring(0, 63) : trayText;
             _notifyIcon.Icon = running ? _activeIcon : _inactiveIcon;
         }
 
@@ -1184,14 +1609,25 @@ namespace AudioBridgeWin
 
     public static class ProgramRunner
     {
-        public static void RunTray(string connectIp, int port, string pcName, bool micMode)
+        private static PcContentMode ParseContentMode(string raw)
         {
+            if (string.Equals(raw, "audio_video", StringComparison.OrdinalIgnoreCase)) return PcContentMode.AudioAndVideo;
+            if (string.Equals(raw, "video", StringComparison.OrdinalIgnoreCase)) return PcContentMode.VideoOnly;
+            return PcContentMode.AudioOnly;
+        }
+
+        public static void RunTray(string connectIp, int port, int videoPort, string contentMode, string pcName, bool micMode, string scriptDir)
+        {
+            NativeWindowHelper.EnableDpiAwareness();
             NativeWindowHelper.HideConsole();
             var engine = new AudioBridgeEngine
             {
                 ConnectTargets = connectIp ?? "",
                 Port = port,
+                VideoPort = videoPort,
+                ContentMode = ParseContentMode(contentMode),
                 PcName = pcName,
+                ScriptDirectory = scriptDir ?? "",
                 Mode = micMode ? BridgeMode.PhoneMicToPc : BridgeMode.PcToPhones
             };
 
@@ -1207,13 +1643,17 @@ namespace AudioBridgeWin
             uiThread.Join();
         }
 
-        public static void RunConsole(string connectIp, int port, string pcName, bool micMode)
+        public static void RunConsole(string connectIp, int port, int videoPort, string contentMode, string pcName, bool micMode, string scriptDir)
         {
+            NativeWindowHelper.EnableDpiAwareness();
             var engine = new AudioBridgeEngine
             {
                 ConnectTargets = connectIp ?? "",
                 Port = port,
+                VideoPort = videoPort,
+                ContentMode = ParseContentMode(contentMode),
                 PcName = pcName,
+                ScriptDirectory = scriptDir ?? "",
                 Mode = micMode ? BridgeMode.PhoneMicToPc : BridgeMode.PcToPhones
             };
 
@@ -1235,11 +1675,14 @@ namespace AudioBridgeWin
 
 Add-Type -TypeDefinition $csharpCode -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Language CSharp
 
+$scriptDir = $PSScriptRoot
+if ([string]::IsNullOrEmpty($scriptDir)) { $scriptDir = (Get-Location).Path }
+
 if ($NoTray) {
     $ips = [AudioBridgeWin.AudioBridgeEngine]::GetLocalIPv4Addresses()
     Write-Host ""
-    Write-Host "AudioBridge PC (Modo Consola) | IP(s): $($ips -join ', ') | Porta: $Port" -ForegroundColor Cyan
-    [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $Name, $MicMode.IsPresent)
+    Write-Host "AudioBridge PC (Modo Consola | Conteudo: $Content) | IP(s): $($ips -join ', ') | Audio: $Port | Video: $VideoPort" -ForegroundColor Cyan
+    [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $VideoPort, $Content, $Name, $MicMode.IsPresent, $scriptDir)
 } else {
-    [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $Name, $MicMode.IsPresent)
+    [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $VideoPort, $Content, $Name, $MicMode.IsPresent, $scriptDir)
 }

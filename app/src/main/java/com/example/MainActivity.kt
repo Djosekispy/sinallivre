@@ -269,6 +269,11 @@ fun AudioBridgeApp(
     val isReceiverConnecting by viewModel.isReceiverConnecting.collectAsStateWithLifecycle()
     val receiverPackets by viewModel.receiverPacketsCount.collectAsStateWithLifecycle()
     val receiverError by viewModel.receiverError.collectAsStateWithLifecycle()
+    val isVideoReceiving by viewModel.isVideoReceiving.collectAsStateWithLifecycle()
+    val videoWidth by viewModel.videoWidth.collectAsStateWithLifecycle()
+    val videoHeight by viewModel.videoHeight.collectAsStateWithLifecycle()
+    val videoFramesCount by viewModel.videoFramesCount.collectAsStateWithLifecycle()
+    val activePcMediaMode by viewModel.activePcMediaMode.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
@@ -383,6 +388,13 @@ fun AudioBridgeApp(
                         isPublicMode = isPublicMode,
                         channelName = channelName,
                         isAnnouncing = isAnnouncing,
+                        isVideoReceiving = isVideoReceiving,
+                        videoWidth = videoWidth,
+                        videoHeight = videoHeight,
+                        videoFramesCount = videoFramesCount,
+                        activePcMediaMode = activePcMediaMode,
+                        onAttachVideoSurface = viewModel::attachVideoSurface,
+                        onDetachVideoSurface = viewModel::detachVideoSurface,
                         onReceiverSourceChange = viewModel::setReceiverSourceType,
                         onPcIpChange = viewModel::setPcIp,
                         onVolumeChange = viewModel::setReceiverVolume,

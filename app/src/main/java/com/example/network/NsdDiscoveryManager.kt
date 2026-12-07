@@ -7,6 +7,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import com.example.audio.AudioConstants
+import com.example.audio.PcMediaMode
 import com.example.utils.NetworkUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,8 @@ data class DiscoveredChannel(
     val ip: String,
     val port: Int,
     val source: ChannelSource = ChannelSource.PHONE,
+    val mediaMode: PcMediaMode = PcMediaMode.AUDIO,
+    val videoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -86,11 +89,19 @@ class NsdDiscoveryManager(context: Context) {
                     val parts = msg.removePrefix(BEACON_PREFIX_PC).split("|")
                     val pcName = parts.getOrNull(0)?.trim()?.ifBlank { "Computador" } ?: "Computador"
                     val port = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_PORT
+                    val mediaMode = when (parts.getOrNull(2)?.trim()?.uppercase()) {
+                        "AUDIO_VIDEO" -> PcMediaMode.AUDIO_VIDEO
+                        "VIDEO" -> PcMediaMode.VIDEO
+                        else -> PcMediaMode.AUDIO
+                    }
+                    val videoPort = parts.getOrNull(3)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_VIDEO_PORT
                     DiscoveredChannel(
                         name = pcName,
                         ip = cleanIp,
                         port = port,
-                        source = ChannelSource.PC
+                        source = ChannelSource.PC,
+                        mediaMode = mediaMode,
+                        videoPort = videoPort
                     )
                 }
                 msg.startsWith(BEACON_PREFIX_PC_MIC) -> {

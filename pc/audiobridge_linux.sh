@@ -26,9 +26,11 @@ INSTALLED_ICON="$ICON_DIR/audiobridge.svg"
 DESKTOP_FILENAME="audiobridge.desktop"
 
 PORT="${PORT:-5000}"
+VIDEO_PORT="${VIDEO_PORT:-5002}"
 BEACON_PORT=5001
 PC_NAME="$(hostname 2>/dev/null || echo 'Linux-PC')"
 MODE="serve"
+CONTENT_MODE="audio"
 CONNECT_IPS=""
 CUSTOM_DEVICE=""
 
@@ -45,12 +47,17 @@ Uso: $0 [OPÇÃO]
 
 Modos de execução:
   (sem argumentos)      PC -> Telemóvel(is) no terminal (Descoberta na aba Canais)
-  --gui                 Abre a interface gráfica com botão de Ligar/Parar e Reload de IP
-  --interactive         Menu interactivo no terminal com opção de Reload de IP
+  --gui                 Abre a interface gráfica com selector Áudio/Vídeo e Reload de IP
+  --interactive         Menu interactivo no terminal com opção de Reload de IP e Conteúdo
   --connect IP1,IP2     Envia áudio directamente para os IPs indicados
   --mic                 Usa o telemóvel como microfone sem fios no PC
+  --audio               Transmite só áudio do PC (padrão)
+  --audio-video         Transmite áudio + vídeo (ecrã do PC via ffmpeg)
+  --video               Transmite só vídeo (ecrã do PC via ffmpeg)
+  --content MODO        Define o conteúdo: audio, audio_video ou video
   --device FONTE        Define manualmente a saída (sink) ou fonte monitor PulseAudio/PipeWire
-  --port PORTA          Porta TCP/UDP (padrão: 5000)
+  --port PORTA          Porta TCP/UDP de áudio (padrão: 5000)
+  --video-port PORTA    Porta TCP de vídeo (padrão: 5002)
   --name NOME           Nome do computador anunciado na rede (padrão: $PC_NAME)
 
 Instalação no sistema:
@@ -86,6 +93,30 @@ while [[ $# -gt 0 ]]; do
             MODE="serve"
             shift
             ;;
+        --audio)
+            CONTENT_MODE="audio"
+            shift
+            ;;
+        --audio-video)
+            CONTENT_MODE="audio_video"
+            shift
+            ;;
+        --video)
+            CONTENT_MODE="video"
+            shift
+            ;;
+        --content)
+            case "${2:-audio}" in
+                audio|audio_video|video)
+                    CONTENT_MODE="$2"
+                    ;;
+                *)
+                    echo "[!] Conteúdo inválido '$2'. Use: audio, audio_video ou video."
+                    exit 1
+                    ;;
+            esac
+            shift 2
+            ;;
         --connect)
             MODE="push"
             CONNECT_IPS="${2:-}"
@@ -97,6 +128,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --port)
             PORT="${2:-5000}"
+            shift 2
+            ;;
+        --video-port)
+            VIDEO_PORT="${2:-5002}"
             shift 2
             ;;
         --name)
@@ -404,35 +439,41 @@ resolve_monitor_source() {
     return 1
 }
 
-if [[ "$MODE" == "gui" || "$MODE" == "interactive" ]]; then
+if [[ "$MODE" == "gui" || "$MODE" == "interactive" || ( "$MODE" == "serve" && "$CONTENT_MODE" != "audio" ) ]]; then
+    LAUNCH_PY_MODE="$MODE"
+    if [[ "$MODE" == "serve" ]]; then
+        LAUNCH_PY_MODE="cli"
+    fi
     # Se foi pedido --gui e não há toolkit gráfico instalado (GTK/Tk), abre no terminal em modo interactivo
     if [[ "$MODE" == "gui" ]]; then
         if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-            MODE="interactive"
+            LAUNCH_PY_MODE="interactive"
         elif ! python3 -c "import gi; gi.require_version('Gtk','3.0'); gi.require_version('Gdk','3.0'); from gi.repository import Gtk, Gdk, GLib" >/dev/null 2>&1 && \
              ! python3 -c "import tkinter" >/dev/null 2>&1; then
             for term in x-terminal-emulator gnome-terminal xfce4-terminal mate-terminal konsole lxterminal xterm; do
                 if command -v "$term" >/dev/null 2>&1; then
                     case "$term" in
                         gnome-terminal|xfce4-terminal|mate-terminal)
-                            exec "$term" -- "$SCRIPT_PATH" --interactive --port "$PORT" --name "$PC_NAME"
+                            exec "$term" -- "$SCRIPT_PATH" --interactive --port "$PORT" --video-port "$VIDEO_PORT" --content "$CONTENT_MODE" --name "$PC_NAME"
                             ;;
                         *)
-                            exec "$term" -e "$SCRIPT_PATH --interactive --port $PORT --name $PC_NAME"
+                            exec "$term" -e "$SCRIPT_PATH --interactive --port $PORT --video-port $VIDEO_PORT --content $CONTENT_MODE --name $PC_NAME"
                             ;;
                     esac
                 fi
             done
-            MODE="interactive"
+            LAUNCH_PY_MODE="interactive"
         fi
     fi
 
-    python3 /dev/fd/3 "$MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" 3<<'PYEOF'
+    python3 /dev/fd/3 "$LAUNCH_PY_MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" "$VIDEO_PORT" "$CONTENT_MODE" 3<<'PYEOF'
 import ipaddress
 import os
 import queue
+import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -446,6 +487,10 @@ initial_connect = sys.argv[5].strip()
 initial_device = sys.argv[6].strip()
 icon_path = sys.argv[7]
 script_path = sys.argv[8]
+default_video_port = int(sys.argv[9])
+initial_content = sys.argv[10].strip() if len(sys.argv) > 10 else "audio"
+if initial_content not in ("audio", "audio_video", "video"):
+    initial_content = "audio"
 
 
 def pulse_env():
@@ -634,10 +679,43 @@ def resolve_monitor_for_sink(selected_sink=""):
         return None
 
 
+def detect_screen_size(env):
+    if shutil.which("xrandr"):
+        try:
+            out = subprocess.check_output(["xrandr", "--current"], universal_newlines=True, stderr=subprocess.DEVNULL, env=env)
+            m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+                if w > 0 and h > 0:
+                    return f"{w}x{h}"
+        except Exception:
+            pass
+    if shutil.which("xdpyinfo"):
+        try:
+            out = subprocess.check_output(["xdpyinfo"], universal_newlines=True, stderr=subprocess.DEVNULL, env=env)
+            m = re.search(r"dimensions:\s+(\d+x\d+)", out)
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+    return None
+
+
+def find_annexb_start_code(data, offset):
+    idx = data.find(b"\x00\x00\x01", offset)
+    if idx < 0:
+        return -1, 0
+    if idx > offset and data[idx - 1] == 0:
+        return idx - 1, 4
+    return idx, 3
+
+
 class LinuxAudioBridgeEngine:
     def __init__(self, on_update=None, on_log=None):
         self.mode = "serve"  # "serve" ou "mic"
+        self.content_mode = initial_content  # "audio", "audio_video", "video"
         self.port = default_port
+        self.video_port = default_video_port
         self.pc_name = pc_name
         self.connect_ips = initial_connect
         self.selected_sink = initial_device
@@ -650,9 +728,14 @@ class LinuxAudioBridgeEngine:
         self._stop_event = threading.Event()
         self._beacon_wake = threading.Event()
         self._clients = []
+        self._video_clients = []
+        self._latest_sps = None
+        self._latest_pps = None
         self._threads = []
         self._proc = None
+        self._video_proc = None
         self._sock = None
+        self._video_sock = None
         self._sink_mod_id = None
         self._src_mod_id = None
         self._last_error = ""
@@ -665,9 +748,23 @@ class LinuxAudioBridgeEngine:
     def all_ips_text(self):
         return ", ".join(ip for _, ip, _ in self.interfaces)
 
+    def beacon_media_tag(self):
+        if self.content_mode == "audio_video":
+            return "AUDIO_VIDEO"
+        if self.content_mode == "video":
+            return "VIDEO"
+        return "AUDIO"
+
+    def content_label(self):
+        if self.content_mode == "audio_video":
+            return "Áudio + Vídeo (Ecrã)"
+        if self.content_mode == "video":
+            return "Só Vídeo (Ecrã)"
+        return "Só Áudio"
+
     def client_count(self):
         with self._lock:
-            return len(self._clients)
+            return max(len(self._clients), len(self._video_clients))
 
     def _emit_update(self):
         if self.on_update:
@@ -724,18 +821,64 @@ class LinuxAudioBridgeEngine:
             except queue.Full:
                 pass
 
+    def _add_video_client(self):
+        q = queue.Queue(maxsize=90)
+        with self._lock:
+            sps = self._latest_sps
+            pps = self._latest_pps
+            self._video_clients.append(q)
+        for hdr in (sps, pps):
+            if hdr:
+                try:
+                    q.put_nowait(struct.pack(">4sI", b"ABH4", len(hdr)) + hdr)
+                except queue.Full:
+                    pass
+        self._emit_update()
+        return q
+
+    def _remove_video_client(self, q):
+        with self._lock:
+            if q in self._video_clients:
+                self._video_clients.remove(q)
+        self._emit_update()
+
+    def _broadcast_video_nal(self, nal_packet, nal_type):
+        frame = struct.pack(">4sI", b"ABH4", len(nal_packet)) + nal_packet
+        with self._lock:
+            if nal_type == 7:
+                self._latest_sps = nal_packet
+            elif nal_type == 8:
+                self._latest_pps = nal_packet
+            snap = list(self._video_clients)
+        for q in snap:
+            if q.full():
+                if nal_type in (5, 7, 8):
+                    for _ in range(20):
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+                else:
+                    continue
+            try:
+                q.put_nowait(frame)
+            except queue.Full:
+                pass
+
     def start(self):
         if self.running:
             return True
         self._last_error = ""
         self._stop_event.clear()
         self._beacon_wake.clear()
+        self._latest_sps = None
+        self._latest_pps = None
         self.interfaces = get_network_interfaces()
 
         if self.mode == "mic":
             ok = self._start_mic_mode()
         else:
-            ok = self._start_pc_audio_mode()
+            ok = self._start_pc_media_mode()
 
         self.running = ok
         self._emit_update()
@@ -746,23 +889,27 @@ class LinuxAudioBridgeEngine:
         self._beacon_wake.set()
         self.running = False
 
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
-
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.5)
-            except Exception:
+        for s_attr in ("_sock", "_video_sock"):
+            sock = getattr(self, s_attr, None)
+            if sock is not None:
                 try:
-                    self._proc.kill()
-                except Exception:
+                    sock.close()
+                except OSError:
                     pass
-            self._proc = None
+                setattr(self, s_attr, None)
+
+        for p_attr in ("_proc", "_video_proc"):
+            proc = getattr(self, p_attr, None)
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                setattr(self, p_attr, None)
 
         self._unload_virtual_mic()
 
@@ -772,6 +919,9 @@ class LinuxAudioBridgeEngine:
 
         with self._lock:
             self._clients.clear()
+            self._video_clients.clear()
+            self._latest_sps = None
+            self._latest_pps = None
 
         self._emit_update()
 
@@ -788,7 +938,11 @@ class LinuxAudioBridgeEngine:
 
     def _beacon_loop(self, prefix):
         while not self._stop_event.is_set():
-            msg = f"{prefix}|{self.pc_name}|{self.port}".encode("utf-8")
+            if prefix == "AUDIOBRIDGE_PC":
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.beacon_media_tag()}|{self.video_port}"
+            else:
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}"
+            msg = raw_msg.encode("utf-8")
             ifaces = self.interfaces or get_network_interfaces()
             for _, local_ip, brd in ifaces:
                 for target in ("255.255.255.255", brd):
@@ -812,7 +966,35 @@ class LinuxAudioBridgeEngine:
             self._beacon_wake.wait(timeout=2.0)
             self._beacon_wake.clear()
 
-    def _start_pc_audio_mode(self):
+    def _start_pc_media_mode(self):
+        want_audio = self.content_mode in ("audio", "audio_video")
+        want_video = self.content_mode in ("audio_video", "video")
+        targets = [x.strip() for x in self.connect_ips.split(",") if x.strip()]
+
+        audio_started = False
+        video_started = False
+
+        if want_audio:
+            audio_started = self._setup_audio_capture(targets)
+            if not audio_started and not want_video:
+                return False
+
+        if want_video:
+            video_started = self._setup_video_capture()
+            if not video_started and not audio_started:
+                return False
+
+        if not audio_started and not video_started:
+            return False
+
+        if not targets:
+            self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC",), daemon=True))
+
+        for t in self._threads:
+            t.start()
+        return True
+
+    def _setup_audio_capture(self, targets):
         monitor_src = resolve_monitor_for_sink(self.selected_sink)
         if not monitor_src:
             self._last_error = "PulseAudio/PipeWire não respondeu ou nenhuma saída encontrada."
@@ -838,7 +1020,7 @@ class LinuxAudioBridgeEngine:
             return False
 
         self._proc = proc
-        self._log(f"[✓] Captura activa: {monitor_src}")
+        self._log(f"[✓] Captura áudio activa: {monitor_src}")
 
         def capture_worker():
             leftover = b""
@@ -862,12 +1044,13 @@ class LinuxAudioBridgeEngine:
                         pass
                     self._last_error = err or "Captura de áudio terminada pelo sistema."
                     self._log(f"[!] {self._last_error}")
-                    self.running = False
-                    self._stop_event.set()
-                    self._emit_update()
+                    if self.content_mode == "audio":
+                        self.running = False
+                        self._stop_event.set()
+                        self._emit_update()
 
         def serve_client(conn, addr):
-            self._log(f"[+] Telemóvel ligado: {addr[0]}:{addr[1]}")
+            self._log(f"[+] Telemóvel ligado (áudio): {addr[0]}:{addr[1]}")
             q = self._add_client()
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -887,7 +1070,7 @@ class LinuxAudioBridgeEngine:
                     conn.close()
                 except OSError:
                     pass
-                self._log(f"[-] Telemóvel desligado: {addr[0]}")
+                self._log(f"[-] Telemóvel desligado (áudio): {addr[0]}")
 
         def tcp_server():
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -911,9 +1094,10 @@ class LinuxAudioBridgeEngine:
                 if not self._stop_event.is_set():
                     self._last_error = f"Porta TCP {self.port} indisponível: {exc}"
                     self._log(f"[!] {self._last_error}")
-                    self.running = False
-                    self._stop_event.set()
-                    self._emit_update()
+                    if self.content_mode == "audio":
+                        self.running = False
+                        self._stop_event.set()
+                        self._emit_update()
             finally:
                 try:
                     srv.close()
@@ -949,16 +1133,163 @@ class LinuxAudioBridgeEngine:
                             pass
 
         self._threads.append(threading.Thread(target=capture_worker, daemon=True))
-        targets = [x.strip() for x in self.connect_ips.split(",") if x.strip()]
         if targets:
             for ip in targets:
                 self._threads.append(threading.Thread(target=push_worker, args=(ip,), daemon=True))
         else:
             self._threads.append(threading.Thread(target=tcp_server, daemon=True))
-            self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC",), daemon=True))
+        return True
 
-        for t in self._threads:
-            t.start()
+    def _setup_video_capture(self):
+        if not shutil.which("ffmpeg"):
+            self._last_error = "ffmpeg não encontrado. Instale com: sudo apt install ffmpeg"
+            self._log(f"[!] {self._last_error}")
+            return False
+
+        env = os.environ.copy()
+        display = env.get("DISPLAY") or ":0"
+        screen_size = detect_screen_size(env)
+
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel", "error",
+            "-f", "x11grab",
+            "-framerate", "24",
+        ]
+        if screen_size:
+            cmd.extend(["-video_size", screen_size])
+        cmd.extend([
+            "-i", display,
+            "-an",
+            "-vf", "scale='min(1280,iw)':-2",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-profile:v", "baseline",
+            "-pix_fmt", "yuv420p",
+            "-g", "24",
+            "-keyint_min", "24",
+            "-sc_threshold", "0",
+            "-b:v", "2200k",
+            "-maxrate", "2600k",
+            "-bufsize", "1100k",
+            "-x264-params", "repeat-headers=1",
+            "-f", "h264",
+            "pipe:1",
+        ])
+
+        try:
+            vproc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
+        except Exception as exc:
+            self._last_error = f"Falha ao iniciar captura de ecrã (ffmpeg): {exc}"
+            self._log(f"[!] {self._last_error}")
+            return False
+
+        self._video_proc = vproc
+        res_info = screen_size if screen_size else "padrão"
+        self._log(f"[✓] Captura vídeo activa (Ecrã {display} {res_info} -> porta {self.video_port})")
+
+        def video_capture_worker():
+            buf = bytearray()
+            stdout_fd = vproc.stdout.fileno()
+            try:
+                while not self._stop_event.is_set():
+                    chunk = os.read(stdout_fd, 65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    pos, _ = find_annexb_start_code(buf, 0)
+                    if pos < 0:
+                        if len(buf) > 4:
+                            del buf[:-4]
+                        continue
+                    if pos > 0:
+                        del buf[:pos]
+                    while True:
+                        if len(buf) < 4:
+                            break
+                        cur_prefix = 4 if buf[:4] == b"\x00\x00\x00\x01" else 3
+                        next_pos, _ = find_annexb_start_code(buf, cur_prefix)
+                        if next_pos < 0:
+                            break
+                        raw_nal = bytes(buf[cur_prefix:next_pos])
+                        del buf[:next_pos]
+                        if raw_nal:
+                            nal_type = raw_nal[0] & 0x1F
+                            nal_packet = b"\x00\x00\x00\x01" + raw_nal
+                            self._broadcast_video_nal(nal_packet, nal_type)
+            finally:
+                if not self._stop_event.is_set():
+                    err = ""
+                    try:
+                        err = vproc.stderr.read().decode("utf-8", errors="ignore").strip()
+                    except Exception:
+                        pass
+                    self._last_error = err or "Captura de vídeo terminada pelo sistema."
+                    self._log(f"[!] {self._last_error}")
+                    if self.content_mode == "video":
+                        self.running = False
+                        self._stop_event.set()
+                        self._emit_update()
+
+        def serve_video_client(conn, addr):
+            self._log(f"[+] Telemóvel ligado (vídeo): {addr[0]}:{addr[1]}")
+            q = self._add_video_client()
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                conn.settimeout(2.5)
+                while not self._stop_event.is_set():
+                    try:
+                        frame = q.get(timeout=0.4)
+                        conn.sendall(frame)
+                    except queue.Empty:
+                        continue
+            except OSError:
+                pass
+            finally:
+                self._remove_video_client(q)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                self._log(f"[-] Telemóvel desligado (vídeo): {addr[0]}")
+
+        def video_tcp_server():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+            try:
+                srv.bind(("0.0.0.0", self.video_port))
+                srv.listen(8)
+                srv.settimeout(0.8)
+                self._video_sock = srv
+                while not self._stop_event.is_set():
+                    try:
+                        conn, addr = srv.accept()
+                        t = threading.Thread(target=serve_video_client, args=(conn, addr), daemon=True)
+                        t.start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+            except OSError as exc:
+                if not self._stop_event.is_set():
+                    self._last_error = f"Porta TCP vídeo {self.video_port} indisponível: {exc}"
+                    self._log(f"[!] {self._last_error}")
+                    if self.content_mode == "video":
+                        self.running = False
+                        self._stop_event.set()
+                        self._emit_update()
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+
+        self._threads.append(threading.Thread(target=video_capture_worker, daemon=True))
+        self._threads.append(threading.Thread(target=video_tcp_server, daemon=True))
         return True
 
     def _start_mic_mode(self):
@@ -1060,20 +1391,71 @@ class LinuxAudioBridgeEngine:
         return True
 
 
+def run_cli_headless():
+    engine = LinuxAudioBridgeEngine()
+    print("==============================================================")
+    print("  AudioBridge Linux — PC -> Telemóvel(is)")
+    print(f"  Conteúdo    : {engine.content_label()}")
+    print(f"  IP(s) do PC : {engine.all_ips_text()}")
+    if engine.content_mode in ("audio", "audio_video"):
+        print(f"  Porta Áudio : TCP {engine.port}")
+    if engine.content_mode in ("audio_video", "video"):
+        print(f"  Porta Vídeo : TCP {engine.video_port}")
+    print(f"  Descoberta  : Visível na aba Canais como '{engine.pc_name}'")
+    print("==============================================================")
+    print("  Dica: digite 'r' + Enter para Reload de IP se mudar de rede.")
+    print("  Prima Ctrl+C para terminar.")
+
+    if not engine.start():
+        sys.exit(1)
+
+    def tty_listener():
+        try:
+            with open("/dev/tty", "r") as tty:
+                while engine.running:
+                    line = tty.readline()
+                    if not line:
+                        break
+                    if line.strip().lower() == "r":
+                        engine.reload_network()
+        except OSError:
+            pass
+
+    threading.Thread(target=tty_listener, daemon=True).start()
+    try:
+        while engine.running:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        engine.stop()
+
+
 def run_interactive_cli():
     engine = LinuxAudioBridgeEngine()
     engine.start()
+    content_cycle = ["audio", "audio_video", "video"]
     while True:
         print("\n==============================================================")
         print("  AudioBridge Linux — Modo Interactivo")
         print(f"  Estado      : {'ACTIVO' if engine.running else 'PARADO'}")
-        print(f"  Modo        : {'PC -> Telemóvel (Som)' if engine.mode == 'serve' else 'Telemóvel -> PC (Microfone)'}")
-        print(f"  IP(s) do PC : {engine.all_ips_text()} (Porta {engine.port})")
+        if engine.mode == "serve":
+            print(f"  Modo        : PC -> Telemóvel ({engine.content_label()})")
+            ports_txt = f"Áudio {engine.port}" if engine.content_mode == "audio" else (
+                f"Vídeo {engine.video_port}" if engine.content_mode == "video"
+                else f"Áudio {engine.port} / Vídeo {engine.video_port}"
+            )
+            print(f"  IP(s) do PC : {engine.all_ips_text()} ({ports_txt})")
+        else:
+            print("  Modo        : Telemóvel -> PC (Microfone)")
+            print(f"  IP(s) do PC : {engine.all_ips_text()} (UDP {engine.port})")
         print(f"  Ligados     : {engine.client_count()}")
         print("--------------------------------------------------------------")
         print("  [r] Reload IP (actualizar IP / rede)")
         print("  [s] Ligar / Parar")
-        print("  [m] Alternar Modo (Som do PC / Microfone)")
+        print("  [m] Alternar Modo (PC -> Telemóvel / Microfone)")
+        if engine.mode == "serve":
+            print("  [c] Conteúdo (Só Áudio / Áudio + Vídeo / Só Vídeo)")
         print("  [q] Sair")
         print("==============================================================")
         try:
@@ -1091,6 +1473,13 @@ def run_interactive_cli():
             was = engine.running
             engine.stop()
             engine.mode = "mic" if engine.mode == "serve" else "serve"
+            if was:
+                engine.start()
+        elif choice == "c" and engine.mode == "serve":
+            was = engine.running
+            engine.stop()
+            idx = content_cycle.index(engine.content_mode) if engine.content_mode in content_cycle else 0
+            engine.content_mode = content_cycle[(idx + 1) % len(content_cycle)]
             if was:
                 engine.start()
         elif choice == "q":
@@ -1115,7 +1504,7 @@ def run_gtk_gui():
             continue
 
     win = Gtk.Window(title="AudioBridge PC")
-    win.set_default_size(430, 460)
+    win.set_default_size(440, 500)
     win.set_border_width(14)
     try:
         win.set_wmclass("audiobridge", "AudioBridge PC")
@@ -1131,7 +1520,7 @@ def run_gtk_gui():
     win.add(vbox)
 
     header = Gtk.Label()
-    header.set_markup("<b>AudioBridge PC</b>  —  Áudio Wi-Fi para Android")
+    header.set_markup("<b>AudioBridge PC</b>  —  Áudio &amp; Vídeo Wi-Fi para Android")
     header.set_xalign(0)
     vbox.pack_start(header, False, False, 0)
 
@@ -1159,7 +1548,7 @@ def run_gtk_gui():
     ip_box.pack_start(all_ips_label, False, False, 0)
     vbox.pack_start(ip_frame, False, False, 0)
 
-    # Modo e Dispositivo de Áudio
+    # Modo, Conteúdo e Dispositivo de Áudio
     cfg_frame = Gtk.Frame(label=" Configuração ")
     cfg_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
     cfg_box.set_border_width(10)
@@ -1168,11 +1557,21 @@ def run_gtk_gui():
     mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     mode_row.pack_start(Gtk.Label(label="Modo:", xalign=0), False, False, 0)
     mode_combo = Gtk.ComboBoxText()
-    mode_combo.append("serve", "PC → Telemóveis (Som do PC)")
+    mode_combo.append("serve", "PC → Telemóveis (Transmitir)")
     mode_combo.append("mic", "Telemóvel → PC (Microfone)")
     mode_combo.set_active(0)
     mode_row.pack_start(mode_combo, True, True, 0)
     cfg_box.pack_start(mode_row, False, False, 0)
+
+    content_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    content_row.pack_start(Gtk.Label(label="Conteúdo:", xalign=0), False, False, 0)
+    content_combo = Gtk.ComboBoxText()
+    content_combo.append("audio", "Só Áudio")
+    content_combo.append("audio_video", "Áudio + Vídeo (Ecrã)")
+    content_combo.append("video", "Só Vídeo (Ecrã)")
+    content_combo.set_active_id(initial_content)
+    content_row.pack_start(content_combo, True, True, 0)
+    cfg_box.pack_start(content_row, False, False, 0)
 
     sink_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     sink_row.pack_start(Gtk.Label(label="Saída:", xalign=0), False, False, 0)
@@ -1238,7 +1637,15 @@ def run_gtk_gui():
     status_icon = None
 
     def refresh_ui():
-        ip_label.set_markup(f"<big><b>{GLib.markup_escape_text(engine.primary_ip())}</b></big>  (Porta {engine.port})")
+        if engine.mode == "serve" and engine.content_mode != "audio":
+            port_info = (
+                f"(Vídeo {engine.video_port})"
+                if engine.content_mode == "video"
+                else f"(Áudio {engine.port} / Vídeo {engine.video_port})"
+            )
+        else:
+            port_info = f"(Porta {engine.port})"
+        ip_label.set_markup(f"<big><b>{GLib.markup_escape_text(engine.primary_ip())}</b></big>  {port_info}")
         all_ips_label.set_markup(
             f"<small>Todos os IPs: {GLib.markup_escape_text(engine.all_ips_text())}</small>"
         )
@@ -1246,10 +1653,10 @@ def run_gtk_gui():
             btn_toggle.set_label("Parar")
             if engine.mode == "serve":
                 c = engine.client_count()
-                status_text = f"● Activo — {c} telemóvel(is) ligado(s)"
+                status_text = f"● Activo ({engine.content_label()}) — {c} ligado(s)"
             else:
                 status_text = "● Microfone virtual activo"
-            status_label.set_markup(f"<span foreground='#16A34A'><b>{status_text}</b></span>")
+            status_label.set_markup(f"<span foreground='#16A34A'><b>{GLib.markup_escape_text(status_text)}</b></span>")
         else:
             btn_toggle.set_label("Iniciar")
             if engine._last_error:
@@ -1259,9 +1666,10 @@ def run_gtk_gui():
             else:
                 status_label.set_markup("<span foreground='#6B7280'><b>○ Parado</b></span>")
 
-        sink_row.set_sensitive(not engine.running and engine.mode == "serve")
+        content_row.set_sensitive(engine.mode == "serve")
+        sink_row.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode != "video")
         mode_combo.set_sensitive(True)
-        target_entry.set_sensitive(not engine.running and engine.mode == "serve")
+        target_entry.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode == "audio")
 
         if tray_status_item is not None:
             tray_status_item.set_label(f"IP: {engine.primary_ip()} ({'Activo' if engine.running else 'Parado'})")
@@ -1276,6 +1684,7 @@ def run_gtk_gui():
             engine.stop()
         else:
             engine.mode = mode_combo.get_active_id() or "serve"
+            engine.content_mode = content_combo.get_active_id() or "audio"
             engine.selected_sink = sink_combo.get_active_id() or ""
             engine.connect_ips = target_entry.get_text().strip()
             engine.start()
@@ -1301,6 +1710,17 @@ def run_gtk_gui():
             engine.start()
         refresh_ui()
 
+    def on_content_changed(_widget):
+        new_content = content_combo.get_active_id() or "audio"
+        if new_content == engine.content_mode:
+            return
+        was_running = engine.running
+        engine.stop()
+        engine.content_mode = new_content
+        if was_running:
+            engine.start()
+        refresh_ui()
+
     def on_quit(_widget=None):
         engine.stop()
         Gtk.main_quit()
@@ -1310,6 +1730,7 @@ def run_gtk_gui():
     btn_copy_ip.connect("clicked", on_copy_ip)
     btn_reload_sinks.connect("clicked", lambda _w: (populate_sinks(), append_log("[↻] Saídas de áudio actualizadas.")))
     mode_combo.connect("changed", on_mode_changed)
+    content_combo.connect("changed", on_content_changed)
 
     # Tray / AppIndicator opcional (se o ambiente gráfico suportar)
     tray_menu = Gtk.Menu()
@@ -1382,24 +1803,25 @@ def run_tk_gui():
 
     root = tk.Tk()
     root.title("AudioBridge PC")
-    root.geometry("430x430")
+    root.geometry("450x480")
 
     ip_var = tk.StringVar()
     all_ips_var = tk.StringVar()
     status_var = tk.StringVar()
     mode_var = tk.StringVar(value="serve")
+    content_var = tk.StringVar(value=initial_content)
     targets_var = tk.StringVar(value=initial_connect)
 
     log_q = queue.Queue()
     engine = LinuxAudioBridgeEngine(on_log=lambda m: log_q.put(m))
 
     def refresh():
-        ip_var.set(f"{engine.primary_ip()}  (Porta {engine.port})")
+        ip_var.set(f"{engine.primary_ip()}  (Áudio {engine.port} / Vídeo {engine.video_port})")
         all_ips_var.set(f"Todos os IPs: {engine.all_ips_text()}")
         if engine.running:
             btn_toggle.config(text="Parar")
             if engine.mode == "serve":
-                status_var.set(f"Activo — {engine.client_count()} telemóvel(is) ligado(s)")
+                status_var.set(f"Activo ({engine.content_label()}) — {engine.client_count()} ligado(s)")
             else:
                 status_var.set("Microfone virtual activo")
         else:
@@ -1422,7 +1844,7 @@ def run_tk_gui():
     ttk.Label(frame, text="AudioBridge PC", font=("Sans", 12, "bold")).pack(anchor="w")
     ip_row = ttk.Frame(frame)
     ip_row.pack(fill="x", pady=(8, 2))
-    ttk.Label(ip_row, textvariable=ip_var, font=("Monospace", 11, "bold")).pack(side="left")
+    ttk.Label(ip_row, textvariable=ip_var, font=("Monospace", 10, "bold")).pack(side="left")
     ttk.Button(ip_row, text="↻ Reload IP", command=lambda: (engine.reload_network(), refresh())).pack(side="right", padx=(4, 0))
     ttk.Button(ip_row, text="Copiar IP", command=lambda: (root.clipboard_clear(), root.clipboard_append(engine.primary_ip()))).pack(side="right")
     ttk.Label(frame, textvariable=all_ips_var).pack(anchor="w", pady=(0, 8))
@@ -1431,12 +1853,20 @@ def run_tk_gui():
         was = engine.running
         engine.stop()
         engine.mode = mode_var.get()
+        engine.content_mode = content_var.get()
         if was:
             engine.start()
         refresh()
 
-    ttk.Radiobutton(frame, text="PC → Telemóveis (Som do PC)", variable=mode_var, value="serve", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="PC → Telemóveis (Transmitir)", variable=mode_var, value="serve", command=switch_mode).pack(anchor="w")
     ttk.Radiobutton(frame, text="Telemóvel → PC (Microfone)", variable=mode_var, value="mic", command=switch_mode).pack(anchor="w")
+
+    ttk.Label(frame, text="Conteúdo (PC → Telemóveis):").pack(anchor="w", pady=(8, 2))
+    content_row = ttk.Frame(frame)
+    content_row.pack(fill="x")
+    ttk.Radiobutton(content_row, text="Só Áudio", variable=content_var, value="audio", command=switch_mode).pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(content_row, text="Áudio + Vídeo", variable=content_var, value="audio_video", command=switch_mode).pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(content_row, text="Só Vídeo", variable=content_var, value="video", command=switch_mode).pack(side="left")
 
     ttk.Label(frame, text="IP(s) destino (vazio = automático):").pack(anchor="w", pady=(8, 2))
     ttk.Entry(frame, textvariable=targets_var).pack(fill="x")
@@ -1447,7 +1877,7 @@ def run_tk_gui():
     btn_toggle = ttk.Button(
         ctrl,
         text="Parar",
-        command=lambda: (engine.stop() if engine.running else (setattr(engine, "connect_ips", targets_var.get().strip()), engine.start()), refresh()),
+        command=lambda: (engine.stop() if engine.running else (setattr(engine, "connect_ips", targets_var.get().strip()), setattr(engine, "content_mode", content_var.get()), engine.start()), refresh()),
     )
     btn_toggle.pack(side="right")
 
@@ -1461,7 +1891,9 @@ def run_tk_gui():
     root.mainloop()
 
 
-if launch_mode == "interactive":
+if launch_mode == "cli":
+    run_cli_headless()
+elif launch_mode == "interactive":
     run_interactive_cli()
 else:
     try:
