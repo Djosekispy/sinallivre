@@ -1140,55 +1140,231 @@ class LinuxAudioBridgeEngine:
             self._threads.append(threading.Thread(target=tcp_server, daemon=True))
         return True
 
-    def _setup_video_capture(self):
-        if not shutil.which("ffmpeg"):
-            self._last_error = "ffmpeg não encontrado. Instale com: sudo apt install ffmpeg"
-            self._log(f"[!] {self._last_error}")
-            return False
-
-        env = os.environ.copy()
-        display = env.get("DISPLAY") or ":0"
-        screen_size = detect_screen_size(env)
-
-        cmd = [
-            "ffmpeg",
-            "-nostdin",
-            "-loglevel", "error",
-            "-f", "x11grab",
-            "-framerate", "24",
-        ]
-        if screen_size:
-            cmd.extend(["-video_size", screen_size])
-        cmd.extend([
-            "-i", display,
-            "-an",
-            "-vf", "scale='min(1280,iw)':-2",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-tune", "zerolatency",
-            "-profile:v", "baseline",
-            "-pix_fmt", "yuv420p",
-            "-g", "24",
-            "-keyint_min", "24",
-            "-sc_threshold", "0",
-            "-b:v", "2200k",
-            "-maxrate", "2600k",
-            "-bufsize", "1100k",
-            "-x264-params", "repeat-headers=1",
-            "-f", "h264",
-            "pipe:1",
-        ])
-
+    def _try_wayland_portal_capture(self, env):
+        if not (shutil.which("gst-launch-1.0") and shutil.which("gst-inspect-1.0")):
+            return None, "GStreamer não instalado (instale gstreamer1.0-pipewire e gstreamer1.0-plugins-ugly)."
         try:
-            vproc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
+            has_pw = subprocess.call(["gst-inspect-1.0", "pipewiresrc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env) == 0
+            has_x264 = subprocess.call(["gst-inspect-1.0", "x264enc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env) == 0
+            if not (has_pw and has_x264):
+                return None, "Plugins GStreamer em falta (instale gstreamer1.0-pipewire gstreamer1.0-plugins-ugly)."
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
         except Exception as exc:
-            self._last_error = f"Falha ao iniciar captura de ecrã (ffmpeg): {exc}"
-            self._log(f"[!] {self._last_error}")
-            return False
+            return None, f"Portal Wayland indisponível: {exc}"
+
+        pw_fd = None
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+            portal_bus = "org.freedesktop.portal.Desktop"
+            portal_path = "/org/freedesktop/portal/desktop"
+            sc_iface = "org.freedesktop.portal.ScreenCast"
+
+            def portal_request(method, signature, arg_tuple, token):
+                req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+                loop = GLib.MainLoop()
+                outcome = {"code": -1, "results": {}, "timed_out": False}
+
+                def on_response(_conn, _sender_name, _obj_path, _iface_name, _sig_name, params):
+                    code, results = params.unpack()
+                    outcome["code"] = code
+                    outcome["results"] = results
+                    if loop.is_running():
+                        loop.quit()
+
+                def on_timeout():
+                    outcome["timed_out"] = True
+                    if loop.is_running():
+                        loop.quit()
+                    return False
+
+                sub_id = bus.signal_subscribe(
+                    portal_bus,
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    req_path,
+                    None,
+                    Gio.DBusSignalFlags.NONE,
+                    on_response,
+                )
+                timeout_id = GLib.timeout_add_seconds(30, on_timeout)
+                try:
+                    bus.call_sync(
+                        portal_bus,
+                        portal_path,
+                        sc_iface,
+                        method,
+                        GLib.Variant(signature, arg_tuple),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        -1,
+                        None,
+                    )
+                    if outcome["code"] == -1 and not outcome["timed_out"]:
+                        loop.run()
+                finally:
+                    if not outcome["timed_out"]:
+                        GLib.source_remove(timeout_id)
+                    bus.signal_unsubscribe(sub_id)
+                return outcome["code"], outcome["results"]
+
+            suffix = str(int(time.time() * 1000))
+            tok1 = f"ab_cs_{suffix}"
+            code1, res1 = portal_request(
+                "CreateSession",
+                "(a{sv})",
+                ({
+                    "handle_token": GLib.Variant("s", tok1),
+                    "session_handle_token": GLib.Variant("s", f"ab_sess_{suffix}"),
+                },),
+                tok1,
+            )
+            if code1 != 0 or "session_handle" not in res1:
+                return None, "Não foi possível criar sessão de ecrã Wayland."
+            session_handle = res1["session_handle"]
+
+            tok2 = f"ab_ss_{suffix}"
+            code2, _ = portal_request(
+                "SelectSources",
+                "(oa{sv})",
+                (
+                    session_handle,
+                    {
+                        "handle_token": GLib.Variant("s", tok2),
+                        "types": GLib.Variant("u", 1),
+                        "multiple": GLib.Variant("b", False),
+                        "cursor_mode": GLib.Variant("u", 2),
+                    },
+                ),
+                tok2,
+            )
+            if code2 != 0:
+                return None, "Seleção de monitor Wayland falhou."
+
+            tok3 = f"ab_st_{suffix}"
+            code3, res3 = portal_request(
+                "Start",
+                "(osa{sv})",
+                (
+                    session_handle,
+                    "",
+                    {"handle_token": GLib.Variant("s", tok3)},
+                ),
+                tok3,
+            )
+            if code3 != 0 or not res3.get("streams"):
+                return None, "Partilha de ecrã Wayland cancelada pelo utilizador."
+            node_id = res3["streams"][0][0]
+
+            res_var, out_fd_list = bus.call_with_unix_fd_list_sync(
+                portal_bus,
+                portal_path,
+                sc_iface,
+                "OpenPipeWireRemote",
+                GLib.Variant("(oa{sv})", (session_handle, {})),
+                GLib.VariantType("(h)"),
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+                None,
+            )
+            fd_idx = res_var.unpack()[0]
+            pw_fd = out_fd_list.get(fd_idx)
+
+            gst_cmd = [
+                "gst-launch-1.0", "-q",
+                "pipewiresrc", f"fd={pw_fd}", f"path={node_id}", "do-timestamp=true", "keepalive-time=1000",
+                "!", "videoconvert",
+                "!", "videorate",
+                "!", "video/x-raw,max-framerate=24/1",
+                "!", "x264enc", "tune=zerolatency", "speed-preset=ultrafast", "bitrate=2200", "key-int-max=24",
+                "!", "video/x-h264,profile=baseline,stream-format=byte-stream,alignment=nal",
+                "!", "fdsink", "fd=1",
+            ]
+            vproc = subprocess.Popen(
+                gst_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                pass_fds=(pw_fd,),
+                env=env,
+            )
+            os.close(pw_fd)
+            pw_fd = None
+            return vproc, f"Wayland PipeWire (nó {node_id})"
+        except Exception as exc:
+            if pw_fd is not None:
+                try:
+                    os.close(pw_fd)
+                except OSError:
+                    pass
+            return None, f"Falha no portal Wayland: {exc}"
+
+    def _setup_video_capture(self):
+        env = os.environ.copy()
+        is_wayland = (env.get("XDG_SESSION_TYPE", "").lower() == "wayland") or bool(env.get("WAYLAND_DISPLAY"))
+        vproc = None
+        capture_desc = ""
+
+        if is_wayland:
+            vproc, info = self._try_wayland_portal_capture(env)
+            if vproc is not None:
+                capture_desc = info
+            else:
+                self._log(f"[!] Wayland detectado ({info})")
+                self._log("[!] A tentar x11grab — se o ecrã ficar preto, instale: sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-ugly (ou use sessão 'Ubuntu on Xorg').")
+
+        if vproc is None:
+            if not shutil.which("ffmpeg"):
+                self._last_error = "ffmpeg não encontrado. Instale com: sudo apt install ffmpeg"
+                self._log(f"[!] {self._last_error}")
+                return False
+
+            display = env.get("DISPLAY") or ":0"
+            screen_size = detect_screen_size(env)
+
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-loglevel", "error",
+                "-f", "x11grab",
+                "-framerate", "24",
+            ]
+            if screen_size:
+                cmd.extend(["-video_size", screen_size])
+            cmd.extend([
+                "-i", display,
+                "-an",
+                "-vf", "scale='min(1280,iw)':-2",
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-tune", "zerolatency",
+                "-profile:v", "baseline",
+                "-pix_fmt", "yuv420p",
+                "-g", "24",
+                "-keyint_min", "24",
+                "-sc_threshold", "0",
+                "-b:v", "2200k",
+                "-maxrate", "2600k",
+                "-bufsize", "1100k",
+                "-x264-params", "repeat-headers=1",
+                "-f", "h264",
+                "pipe:1",
+            ])
+
+            try:
+                vproc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env)
+            except Exception as exc:
+                self._last_error = f"Falha ao iniciar captura de ecrã (ffmpeg): {exc}"
+                self._log(f"[!] {self._last_error}")
+                return False
+            res_info = screen_size if screen_size else "padrão"
+            capture_desc = f"Ecrã {display} {res_info}"
 
         self._video_proc = vproc
-        res_info = screen_size if screen_size else "padrão"
-        self._log(f"[✓] Captura vídeo activa (Ecrã {display} {res_info} -> porta {self.video_port})")
+        self._log(f"[✓] Captura vídeo activa ({capture_desc} -> porta {self.video_port})")
 
         def video_capture_worker():
             buf = bytearray()

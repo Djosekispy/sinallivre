@@ -2,6 +2,7 @@ package com.example.video
 
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.media.MediaCodec
 import android.media.MediaFormat
@@ -36,6 +37,7 @@ class VideoStreamReceiver(
     companion object {
         private const val TAG = "VideoStreamReceiver"
         private const val MAX_FRAME_BYTES = 8 * 1024 * 1024
+        private const val MAX_CODEC_INPUT_BYTES = 1024 * 1024
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -49,9 +51,12 @@ class VideoStreamReceiver(
 
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
+    private var cachedIdr: ByteArray? = null
+    private var cachedJpeg: ByteArray? = null
     private var waitingForKeyFrame = true
     private var ptsCounterUs = 0L
 
+    private val jpegPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val active = AtomicBoolean(false)
 
     private val _isVideoReceiving = MutableStateFlow(false)
@@ -81,6 +86,8 @@ class VideoStreamReceiver(
         _videoHeight.value = 0
         cachedSps = null
         cachedPps = null
+        cachedIdr = null
+        cachedJpeg = null
         waitingForKeyFrame = true
         ptsCounterUs = 0L
 
@@ -144,6 +151,7 @@ class VideoStreamReceiver(
     }
 
     fun attachSurface(surface: Surface?) {
+        var shouldPrime = false
         synchronized(codecLock) {
             currentSurface = surface
             val codec = mediaCodec
@@ -155,10 +163,25 @@ class VideoStreamReceiver(
                         Log.w(TAG, "Reiniciando descodificador após troca de Surface: ${e.message}")
                         releaseCodecLocked()
                         waitingForKeyFrame = true
+                        shouldPrime = active.get()
                     }
                 } else if (surface == null) {
                     releaseCodecLocked()
                     waitingForKeyFrame = true
+                }
+            } else if (surface != null && surface.isValid && active.get()) {
+                shouldPrime = true
+            }
+        }
+
+        if (shouldPrime) {
+            scope.launch {
+                val idr = cachedIdr
+                val jpeg = cachedJpeg
+                if (idr != null) {
+                    handleH264Nal(idr)
+                } else if (jpeg != null) {
+                    handleJpegFrame(jpeg)
                 }
             }
         }
@@ -183,6 +206,10 @@ class VideoStreamReceiver(
         receiveJob = null
         closeSocket()
         releaseCodec()
+        cachedSps = null
+        cachedPps = null
+        cachedIdr = null
+        cachedJpeg = null
         _videoWidth.value = 0
         _videoHeight.value = 0
         _videoFramesCount.value = 0L
@@ -203,6 +230,9 @@ class VideoStreamReceiver(
             cachedPps = nalData
             return
         }
+        if (nalType == 5) {
+            cachedIdr = nalData
+        }
 
         synchronized(codecLock) {
             val surface = currentSurface
@@ -212,7 +242,8 @@ class VideoStreamReceiver(
 
             if (mediaCodec == null) {
                 val sps = cachedSps ?: return
-                if (!configureH264CodecLocked(surface, sps, cachedPps)) {
+                val pps = cachedPps ?: return
+                if (!configureH264CodecLocked(surface, sps, pps)) {
                     return
                 }
                 waitingForKeyFrame = true
@@ -222,55 +253,81 @@ class VideoStreamReceiver(
                 if (nalType == 5) {
                     waitingForKeyFrame = false
                 } else {
-                    return
+                    val idr = cachedIdr
+                    if (idr != null) {
+                        queueNalLocked(idr, isKeyFrame = true)
+                        waitingForKeyFrame = false
+                    } else {
+                        return
+                    }
                 }
             }
 
-            val codec = mediaCodec ?: return
-            try {
-                val inputIndex = codec.dequeueInputBuffer(15_000L)
-                if (inputIndex >= 0) {
-                    val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
-                    inputBuffer.clear()
-                    if (inputBuffer.capacity() >= nalData.size) {
-                        inputBuffer.put(nalData)
-                        ptsCounterUs += 33_333L
-                        val flags = if (nalType == 5) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        codec.queueInputBuffer(inputIndex, 0, nalData.size, ptsCounterUs, flags)
-                    } else {
-                        codec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Erro ao enviar frame H.264 para MediaCodec: ${e.message}")
-                releaseCodecLocked()
-                waitingForKeyFrame = true
-            }
+            queueNalLocked(nalData, isKeyFrame = (nalType == 5))
         }
     }
 
-    private fun configureH264CodecLocked(surface: Surface, sps: ByteArray, pps: ByteArray?): Boolean {
-        return try {
-            val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720).apply {
-                setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-                if (pps != null) {
-                    setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+    private fun queueNalLocked(nalData: ByteArray, isKeyFrame: Boolean) {
+        val codec = mediaCodec ?: return
+        try {
+            val inputIndex = codec.dequeueInputBuffer(15_000L)
+            if (inputIndex >= 0) {
+                val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
+                inputBuffer.clear()
+                if (inputBuffer.capacity() >= nalData.size) {
+                    inputBuffer.put(nalData)
+                    ptsCounterUs += 33_333L
+                    val flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    codec.queueInputBuffer(inputIndex, 0, nalData.size, ptsCounterUs, flags)
+                } else {
+                    codec.queueInputBuffer(inputIndex, 0, 0, 0, 0)
                 }
             }
-            codec.configure(format, surface, null, 0)
-            codec.start()
-            mediaCodec = codec
-            startOutputDrainLoop(codec)
-            true
         } catch (e: Exception) {
-            Log.e(TAG, "Falha ao inicializar MediaCodec H.264: ${e.message}", e)
+            Log.w(TAG, "Erro ao enviar frame H.264 para MediaCodec: ${e.message}")
             releaseCodecLocked()
-            false
+            waitingForKeyFrame = true
         }
+    }
+
+    private fun configureH264CodecLocked(surface: Surface, sps: ByteArray, pps: ByteArray): Boolean {
+        val configs = listOf(
+            Triple(true, false, "csd-0+csd-1 low-latency"),
+            Triple(false, false, "csd-0+csd-1 standard"),
+            Triple(false, true, "combined csd-0 standard")
+        )
+        for ((useLowLatency, combineCsd, label) in configs) {
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1280, 720).apply {
+                    if (combineCsd) {
+                        val combined = ByteArray(sps.size + pps.size)
+                        System.arraycopy(sps, 0, combined, 0, sps.size)
+                        System.arraycopy(pps, 0, combined, sps.size, pps.size)
+                        setByteBuffer("csd-0", ByteBuffer.wrap(combined))
+                    } else {
+                        setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                        setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+                    }
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_CODEC_INPUT_BYTES)
+                    if (useLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                }
+                codec.configure(format, surface, null, 0)
+                codec.start()
+                mediaCodec = codec
+                startOutputDrainLoop(codec)
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "Configuração H.264 ($label) falhou: ${e.message}")
+                try { codec?.release() } catch (_: Exception) {}
+            }
+        }
+        Log.e(TAG, "Todas as tentativas de configurar MediaCodec H.264 falharam")
+        releaseCodecLocked()
+        return false
     }
 
     private fun startOutputDrainLoop(codec: MediaCodec) {
@@ -324,6 +381,7 @@ class VideoStreamReceiver(
     }
 
     private fun handleJpegFrame(jpegBytes: ByteArray) {
+        cachedJpeg = jpegBytes
         val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return
         try {
             if (bitmap.width > 0 && bitmap.height > 0) {
@@ -346,7 +404,7 @@ class VideoStreamReceiver(
                     val left = ((cw - dstW) / 2f).toInt()
                     val top = ((ch - dstH) / 2f).toInt()
                     val dstRect = Rect(left, top, left + dstW, top + dstH)
-                    canvas.drawBitmap(bitmap, null, dstRect, null)
+                    canvas.drawBitmap(bitmap, null, dstRect, jpegPaint)
                     _videoFramesCount.value = _videoFramesCount.value + 1L
                 } finally {
                     surface.unlockCanvasAndPost(canvas)

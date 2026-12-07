@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,13 +16,16 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -29,6 +33,7 @@ import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VolumeDown
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -53,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audio.PcMediaMode
@@ -159,7 +165,7 @@ fun ReceiverScreen(
             videoHeight = videoHeight,
             hasAudio = hasAudioStream,
             volume = volume,
-            onToggleMute = { onVolumeChange(if (volume > 0f) 0f else 1f) },
+            onVolumeChange = onVolumeChange,
             onStopClick = onStopClick,
             onAttachSurface = onAttachVideoSurface,
             onDetachSurface = onDetachVideoSurface,
@@ -167,6 +173,106 @@ fun ReceiverScreen(
         )
     } else if (isVideoFullscreen && !showVideoPreview) {
         isVideoFullscreen = false
+    }
+
+    if (showVideoPreview) {
+        Column(
+            modifier = modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(statusColor)
+                        )
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (pcIp.isNotBlank()) {
+                            Text(
+                                text = pcIp,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onStopClick)
+                        .testTag("stop_receiver_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Parar transmissão",
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Parar",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
+            PcVideoStage(
+                videoWidth = videoWidth,
+                videoHeight = videoHeight,
+                videoFramesCount = videoFramesCount,
+                hasAudio = hasAudioStream,
+                volume = volume,
+                isFullscreen = isVideoFullscreen,
+                onVolumeChange = onVolumeChange,
+                onAttachSurface = onAttachVideoSurface,
+                onDetachSurface = onDetachVideoSurface,
+                onEnterFullscreen = { isVideoFullscreen = true },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        }
+        return
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -219,18 +325,6 @@ fun ReceiverScreen(
                                     localIp = localIp,
                                     context = context,
                                     onShowQrClick = { showQrDialog = true }
-                                )
-                            }
-
-                            AnimatedVisibility(visible = showVideoPreview) {
-                                PcVideoPreviewCard(
-                                    videoWidth = videoWidth,
-                                    videoHeight = videoHeight,
-                                    videoFramesCount = videoFramesCount,
-                                    isFullscreen = isVideoFullscreen,
-                                    onAttachSurface = onAttachVideoSurface,
-                                    onDetachSurface = onDetachVideoSurface,
-                                    onEnterFullscreen = { isVideoFullscreen = true }
                                 )
                             }
 
@@ -289,18 +383,6 @@ fun ReceiverScreen(
                                 localIp = localIp,
                                 context = context,
                                 onShowQrClick = { showQrDialog = true }
-                            )
-                        }
-
-                        AnimatedVisibility(visible = showVideoPreview) {
-                            PcVideoPreviewCard(
-                                videoWidth = videoWidth,
-                                videoHeight = videoHeight,
-                                videoFramesCount = videoFramesCount,
-                                isFullscreen = isVideoFullscreen,
-                                onAttachSurface = onAttachVideoSurface,
-                                onDetachSurface = onDetachVideoSurface,
-                                onEnterFullscreen = { isVideoFullscreen = true }
                             )
                         }
 
