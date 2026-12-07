@@ -257,7 +257,6 @@ fun AudioBridgeApp(
     val pcIp by viewModel.pcIp.collectAsStateWithLifecycle()
     val receiverSourceType by viewModel.receiverSourceType.collectAsStateWithLifecycle()
     val localIp by viewModel.localIp.collectAsStateWithLifecycle()
-    val receiverVolume by viewModel.receiverVolume.collectAsStateWithLifecycle()
     val recentConnections by viewModel.recentConnections.collectAsStateWithLifecycle()
 
     val isPublicMode by viewModel.isPublicMode.collectAsStateWithLifecycle()
@@ -304,9 +303,7 @@ fun AudioBridgeApp(
             videoHeight = videoHeight,
             videoFramesCount = videoFramesCount,
             hasAudio = activePcMediaMode != PcMediaMode.VIDEO,
-            volume = receiverVolume,
             isDarkTheme = isDarkTheme,
-            onVolumeChange = viewModel::setReceiverVolume,
             onStopClick = onRequestStopReceiver,
             onMinimize = { isVideoMinimized = true },
             onAttachSurface = viewModel::attachVideoSurface,
@@ -424,7 +421,6 @@ fun AudioBridgeApp(
                         pcIp = pcIp,
                         isReceiving = isReceiving,
                         isConnecting = isReceiverConnecting,
-                        volume = receiverVolume,
                         packetsCount = receiverPackets,
                         errorMessage = receiverError,
                         isPublicMode = isPublicMode,
@@ -440,7 +436,6 @@ fun AudioBridgeApp(
                         onExpandVideoFullscreen = { isVideoMinimized = false },
                         onReceiverSourceChange = viewModel::setReceiverSourceType,
                         onPcIpChange = viewModel::setPcIp,
-                        onVolumeChange = viewModel::setReceiverVolume,
                         onPublicModeToggle = viewModel::setPublicMode,
                         onChannelNameChange = viewModel::setChannelName,
                         onStartClick = onRequestStartReceiver,

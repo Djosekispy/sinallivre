@@ -34,13 +34,9 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.VolumeDown
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -73,7 +69,6 @@ fun ReceiverScreen(
     pcIp: String,
     isReceiving: Boolean,
     isConnecting: Boolean,
-    volume: Float,
     packetsCount: Int,
     errorMessage: String?,
     isPublicMode: Boolean,
@@ -89,7 +84,6 @@ fun ReceiverScreen(
     onExpandVideoFullscreen: () -> Unit = {},
     onReceiverSourceChange: (ReceiverSourceType) -> Unit,
     onPcIpChange: (String) -> Unit,
-    onVolumeChange: (Float) -> Unit,
     onPublicModeToggle: (Boolean) -> Unit,
     onChannelNameChange: (String) -> Unit,
     onStartClick: () -> Unit,
@@ -102,14 +96,10 @@ fun ReceiverScreen(
     val isActionEnabled = isReceiving || !isComputerMode || isValidPcIp
     val isActuallyReceiving = isReceiving && (packetsCount > 0 || videoFramesCount > 0 || isVideoReceiving)
     val showVideoPreview = isComputerMode && isReceiving && (isVideoReceiving || activePcMediaMode != PcMediaMode.AUDIO)
-    val hasAudioStream = !isComputerMode || activePcMediaMode != PcMediaMode.VIDEO
     var showQrDialog by remember { mutableStateOf(false) }
-
-    val isMuted = hasAudioStream && volume <= 0.001f
 
     val statusColor by animateColorAsState(
         targetValue = when {
-            isActuallyReceiving && isMuted -> MaterialTheme.colorScheme.tertiary
             isActuallyReceiving -> MaterialTheme.colorScheme.secondary
             isReceiving || isConnecting -> MaterialTheme.colorScheme.tertiary
             errorMessage != null -> MaterialTheme.colorScheme.error
@@ -119,7 +109,6 @@ fun ReceiverScreen(
     )
 
     val statusText = when {
-        isActuallyReceiving && isMuted -> "Som silenciado (volume a 0%)"
         isActuallyReceiving && isComputerMode && isVideoReceiving && activePcMediaMode == PcMediaMode.VIDEO ->
             "A receber vídeo do PC"
         isActuallyReceiving && isComputerMode && isVideoReceiving ->
@@ -247,12 +236,6 @@ fun ReceiverScreen(
                     .widthIn(max = 600.dp)
                     .clickable(onClick = onExpandVideoFullscreen)
             )
-
-            if (hasAudioStream) {
-                Box(modifier = Modifier.widthIn(max = 600.dp)) {
-                    VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
-                }
-            }
         }
         return
     }
@@ -308,10 +291,6 @@ fun ReceiverScreen(
                                     context = context,
                                     onShowQrClick = { showQrDialog = true }
                                 )
-                            }
-
-                            AnimatedVisibility(visible = hasAudioStream) {
-                                VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
                             }
 
                             if (!isComputerMode) {
@@ -382,10 +361,6 @@ fun ReceiverScreen(
                             statusText = statusText,
                             errorMessage = errorMessage
                         )
-
-                        AnimatedVisibility(visible = hasAudioStream) {
-                            VolumeControlRow(volume = volume, onVolumeChange = onVolumeChange)
-                        }
 
                         if (!isComputerMode) {
                             VisibilityCard(
@@ -471,56 +446,6 @@ private fun LocalIpCard(
                         .size(18.dp)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun VolumeControlRow(
-    volume: Float,
-    onVolumeChange: (Float) -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 4.dp, end = 14.dp, top = 2.dp, bottom = 2.dp)
-        ) {
-            IconButton(
-                onClick = { onVolumeChange(if (volume > 0f) 0f else 1f) },
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = if (volume == 0f) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeDown,
-                    contentDescription = "Silenciar",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Slider(
-                value = volume,
-                onValueChange = onVolumeChange,
-                valueRange = 0f..1f,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("receiver_volume_slider")
-            )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Icon(
-                imageVector = Icons.Rounded.VolumeUp,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(20.dp)
-            )
         }
     }
 }

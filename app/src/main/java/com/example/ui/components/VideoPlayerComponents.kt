@@ -47,15 +47,10 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material.icons.rounded.VolumeDown
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -103,9 +98,7 @@ fun CinemaVideoPlayer(
     videoHeight: Int,
     videoFramesCount: Long,
     hasAudio: Boolean,
-    volume: Float,
     isDarkTheme: Boolean,
-    onVolumeChange: (Float) -> Unit,
     onStopClick: () -> Unit,
     onMinimize: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
@@ -119,7 +112,6 @@ fun CinemaVideoPlayer(
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var controlsVisible by remember { mutableStateOf(true) }
-    var isAdjustingVolume by remember { mutableStateOf(false) }
     var interactionTick by remember { mutableIntStateOf(0) }
     var scaleMode by remember { mutableStateOf(VideoScaleMode.FIT) }
     var scaleFeedbackText by remember { mutableStateOf<String?>(null) }
@@ -129,8 +121,6 @@ fun CinemaVideoPlayer(
     } else {
         16f / 9f
     }
-
-    val isMuted = hasAudio && volume <= 0.001f
 
     // Mantém o ecrã ligado e restaura barras/orientação ao sair do reprodutor
     DisposableEffect(activity) {
@@ -164,8 +154,8 @@ fun CinemaVideoPlayer(
     }
 
     // Esconde automaticamente todos os botões após 3 segundos de reprodução sem interacção
-    LaunchedEffect(controlsVisible, videoFramesCount, isAdjustingVolume, interactionTick) {
-        if (controlsVisible && videoFramesCount > 0L && !isAdjustingVolume) {
+    LaunchedEffect(controlsVisible, videoFramesCount, interactionTick) {
+        if (controlsVisible && videoFramesCount > 0L) {
             delay(3000L)
             controlsVisible = false
         }
@@ -472,7 +462,7 @@ fun CinemaVideoPlayer(
             }
         }
 
-        // Barra inferior estilo reprodutor com volume e botão de parar (auto-ocultável)
+        // Barra inferior estilo reprodutor com modo de fluxo e botão de parar (auto-ocultável)
         AnimatedVisibility(
             visible = controlsVisible,
             enter = fadeIn() + slideInVertically { it / 3 },
@@ -509,83 +499,32 @@ fun CinemaVideoPlayer(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 6.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                            .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (hasAudio) {
-                            IconButton(
-                                onClick = {
-                                    interactionTick++
-                                    onVolumeChange(if (isMuted) 1f else 0f)
-                                },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("floating_audio_mute_button")
-                            ) {
-                                Icon(
-                                    imageVector = when {
-                                        isMuted -> Icons.Rounded.VolumeOff
-                                        volume < 0.5f -> Icons.Rounded.VolumeDown
-                                        else -> Icons.Rounded.VolumeUp
-                                    },
-                                    contentDescription = if (isMuted) "Retomar som" else "Silenciar",
-                                    tint = if (isMuted) Color(0xFFFBBF24) else Color.White,
-                                    modifier = Modifier.size(21.dp)
-                                )
-                            }
-
-                            Slider(
-                                value = volume,
-                                onValueChange = { newValue ->
-                                    isAdjustingVolume = true
-                                    interactionTick++
-                                    onVolumeChange(newValue)
-                                },
-                                onValueChangeFinished = {
-                                    isAdjustingVolume = false
-                                    interactionTick++
-                                },
-                                valueRange = 0f..1f,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.24f)
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("receiver_volume_slider")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.78f),
+                                modifier = Modifier.size(18.dp)
                             )
-
                             Text(
-                                text = "${(volume * 100).toInt()}%",
+                                text = if (hasAudio) {
+                                    "Vídeo e áudio em directo"
+                                } else {
+                                    "Transmissão só de vídeo"
+                                },
                                 style = MaterialTheme.typography.labelMedium,
-                                fontFamily = JetBrainsMono,
-                                color = Color.White.copy(alpha = 0.85f),
-                                modifier = Modifier.width(38.dp)
+                                color = Color.White.copy(alpha = 0.86f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Videocam,
-                                    contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.72f),
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Transmissão só de vídeo",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = Color.White.copy(alpha = 0.78f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
                         }
 
                         Surface(
