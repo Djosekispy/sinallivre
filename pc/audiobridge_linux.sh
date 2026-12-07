@@ -409,7 +409,7 @@ if [[ "$MODE" == "gui" || "$MODE" == "interactive" ]]; then
     if [[ "$MODE" == "gui" ]]; then
         if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
             MODE="interactive"
-        elif ! python3 -c "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk" >/dev/null 2>&1 && \
+        elif ! python3 -c "import gi; gi.require_version('Gtk','3.0'); gi.require_version('Gdk','3.0'); from gi.repository import Gtk, Gdk, GLib" >/dev/null 2>&1 && \
              ! python3 -c "import tkinter" >/dev/null 2>&1; then
             for term in x-terminal-emulator gnome-terminal xfce4-terminal mate-terminal konsole lxterminal xterm; do
                 if command -v "$term" >/dev/null 2>&1; then
@@ -427,7 +427,7 @@ if [[ "$MODE" == "gui" || "$MODE" == "interactive" ]]; then
         fi
     fi
 
-    exec python3 - "$MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" <<'PYEOF'
+    python3 /dev/fd/3 "$MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" 3<<'PYEOF'
 import ipaddress
 import os
 import queue
@@ -1101,7 +1101,8 @@ def run_interactive_cli():
 def run_gtk_gui():
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gdk, GLib, Gtk
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
 
     app_indicator = None
     indicator_mod = None
@@ -1116,7 +1117,10 @@ def run_gtk_gui():
     win = Gtk.Window(title="AudioBridge PC")
     win.set_default_size(430, 460)
     win.set_border_width(14)
-    win.set_wmclass("audiobridge", "AudioBridge PC")
+    try:
+        win.set_wmclass("audiobridge", "AudioBridge PC")
+    except Exception:
+        pass
     if os.path.exists(icon_path):
         try:
             win.set_icon_from_file(icon_path)
@@ -1462,12 +1466,14 @@ if launch_mode == "interactive":
 else:
     try:
         run_gtk_gui()
-    except Exception:
+    except Exception as gtk_exc:
+        print(f"[!] Não foi possível abrir a interface GTK ({gtk_exc}); a tentar alternativa...", file=sys.stderr, flush=True)
         try:
             run_tk_gui()
         except Exception:
             run_interactive_cli()
 PYEOF
+    exit $?
 fi
 
 if [[ "$MODE" == "mic" ]]; then
@@ -1502,7 +1508,7 @@ if [[ "$MODE" == "mic" ]]; then
     fi
 
     # Recebe UDP na porta 5000, remove o cabeçalho de 8 bytes e envia PCM sem buffering para pacat
-    python3 - "$PORT" "$BEACON_PORT" "$PC_NAME" <<'PYEOF' | PULSE_LATENCY_MSEC=20 pacat --playback --device=AudioBridge_VirtualMic_Sink --rate=44100 --channels=2 --format=s16le --latency-msec=20 ${PACAT_PROC_FLAG:+"$PACAT_PROC_FLAG"}
+    python3 /dev/fd/3 "$PORT" "$BEACON_PORT" "$PC_NAME" 3<<'PYEOF' | PULSE_LATENCY_MSEC=20 pacat --playback --device=AudioBridge_VirtualMic_Sink --rate=44100 --channels=2 --format=s16le --latency-msec=20 ${PACAT_PROC_FLAG:+"$PACAT_PROC_FLAG"}
 import ipaddress, os, shutil, socket, subprocess, sys, threading
 
 port = int(sys.argv[1])
@@ -1645,7 +1651,7 @@ if [[ "$(parec --help 2>&1 || true)" == *"--process-time-msec"* ]]; then
 fi
 
 PULSE_LATENCY_MSEC=20 parec --format=s16le --rate=44100 --channels=2 --latency-msec=20 ${PAREC_PROC_FLAG:+"$PAREC_PROC_FLAG"} -d "$MONITOR_SOURCE" | \
-python3 - "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" <<'PYEOF'
+python3 /dev/fd/3 "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" 3<<'PYEOF'
 import ipaddress, os, queue, shutil, socket, subprocess, sys, threading
 
 port = int(sys.argv[1])
