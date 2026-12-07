@@ -90,6 +90,23 @@ chmod +x pc/audiobridge_linux.sh pc/instalar_linux.sh
 ```
 *(Para actualizar após puxar novidades, volte a executar `./pc/instalar_linux.sh`. Para remover: `./pc/audiobridge_linux.sh --uninstall`.)*
 
+### No Windows (PC)
+Não precisa de instalar programas nem dependências Python. Na pasta `pc/` existem duas formas de iniciar:
+
+1. **Modo Gráfico na Barra de Tarefas (Tray Icon — recomendado)**:
+   - Faça duplo clique em **`pc/Iniciar_AudioBridge_PC.bat`** (ou clique com o botão direito em `pc/AudioBridgeWin.ps1` → *Executar com o PowerShell*).
+   - Aparecerá o ícone do **SinalLivre PC** junto ao relógio do Windows com opções para escolher **Só Áudio**, **Áudio + Vídeo (Ecrã)** ou **Só Vídeo (Ecrã)**, copiar o IP ou enviar para IPs específicos.
+2. **Via PowerShell / Terminal**:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -NoTray -Content audio_video
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -NoTray -Content video
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -Connect "192.168.1.45,192.168.1.46"
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -MicMode
+   ```
+- *(Opcional para vídeo H.264 mais fluido)*: coloque o `ffmpeg.exe` na pasta `pc\` ou no `PATH` do sistema; caso contrário, o Windows usa automaticamente captura JPEG nativa via GDI+.
+- *(Nota de rede)*: se o telemóvel não encontrar o computador ou não ligar, confirme que a rede Wi-Fi está definida como **Privada** no Windows e permita o PowerShell na **Firewall do Windows** (portas TCP `5000`/`5002` e UDP `5001`).
+
 ---
 
 ## 📖 Instruções de Utilização
@@ -105,8 +122,8 @@ chmod +x pc/audiobridge_linux.sh pc/instalar_linux.sh
     ```
   - Em sessões **Wayland**, o sistema abrirá o diálogo nativo do ambiente gráfico para autorizar e escolher o monitor/janela a partilhar.
 - **No Windows**:
-  - Faça duplo clique em **`pc/Iniciar_AudioBridge_PC.bat`** → clique no ícone do **SinalLivre PC** na barra de tarefas → **Conteúdo (PC -> Telemóvel)** → escolha *Só Áudio*, *Áudio + Vídeo (Ecra)* ou *So Video (Ecra)*.
-  - Ou em consola: `powershell -ExecutionPolicy Bypass -File pc/AudioBridgeWin.ps1 -NoTray -Content audio_video`
+  - Abra **`pc/Iniciar_AudioBridge_PC.bat`** → clique no ícone do **SinalLivre PC** na barra de tarefas → **Conteudo (PC -> Telemovel)** → escolha *So Audio*, *Audio + Video (Ecra)* ou *So Video (Ecra)*.
+  - Ou execute em consola: `powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -NoTray -Content audio_video`
 - **No Telemóvel**:
   - Abra a aba **Canais** e toque no seu computador (ou vá a **Receptor → Computador**, introduza o IP do PC e prima **Ouvir**).
 - **Via Cabo USB (latência mínima)**:
