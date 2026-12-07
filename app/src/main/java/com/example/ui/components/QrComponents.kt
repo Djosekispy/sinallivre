@@ -135,7 +135,7 @@ fun QrCodeDialog(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = channelName.ifBlank { "Receptor AudioBridge" },
+                            text = channelName.ifBlank { "Receptor SinalLivre" },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,

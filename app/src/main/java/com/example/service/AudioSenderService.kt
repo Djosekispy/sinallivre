@@ -231,7 +231,7 @@ class AudioSenderService : Service() {
         val muteLabel = if (muted) getString(R.string.action_unmute) else getString(R.string.action_mute)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AudioBridge (Emissor)")
+            .setContentTitle("SinalLivre (Emissor)")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openAppIntent)

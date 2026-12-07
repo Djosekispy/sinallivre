@@ -296,7 +296,7 @@ class AudioReceiverService : Service() {
         val muteLabel = if (muted) getString(R.string.action_unmute) else getString(R.string.action_mute)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("AudioBridge (Receptor)")
+            .setContentTitle("SinalLivre (Receptor)")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openAppIntent)
@@ -561,7 +561,7 @@ class AudioReceiverService : Service() {
                         }
                     } else {
                         Log.e(TAG, "Ligação recusada pelo PC ($pcIp:$port)", e)
-                        audioErrorToReport = "Porta $port fechada em $pcIp. Inicie AudioBridge no PC."
+                        audioErrorToReport = "Porta $port fechada em $pcIp. Inicie o SinalLivre no PC."
                     }
                 }
             } catch (e: SocketTimeoutException) {

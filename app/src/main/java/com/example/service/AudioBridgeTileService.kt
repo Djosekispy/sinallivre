@@ -148,7 +148,7 @@ class AudioBridgeTileService : TileService() {
         val activeMode = prefs.getString("pref_active_mode", "RECEIVER") ?: "RECEIVER"
 
         tile.state = if (isActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "AudioBridge"
+        tile.label = "SinalLivre"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
                 activeSubtitle != null -> activeSubtitle

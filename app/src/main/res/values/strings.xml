@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">AudioBridge</string>
+    <string name="app_name">SinalLivre</string>
     <string name="sender_mode">Emissor</string>
     <string name="receiver_mode">Receptor</string>
     <string name="start_transmission">Iniciar Transmissão</string>
@@ -15,7 +15,7 @@
     <string name="stats_packet_loss">Pacotes perdidos:</string>
     <string name="drm_warning_title">Aviso de Protecção de Áudio (DRM)</string>
     <string name="drm_warning_desc">Algumas aplicações (como Netflix, Spotify em certas faixas, aplicações bancárias e chamadas telefónicas) proíbem a captura de áudio pelo sistema Android por motivos de segurança. Nesses casos, a aplicação transmitirá silêncio.</string>
-    <string name="tile_label">AudioBridge</string>
+    <string name="tile_label">SinalLivre</string>
     <string name="action_mute">Silenciar</string>
     <string name="action_unmute">Retomar</string>
     <string name="action_stop">Parar</string>

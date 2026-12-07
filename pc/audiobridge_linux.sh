@@ -184,9 +184,9 @@ EOF
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=AudioBridge PC
-GenericName=Coluna e Microfone Sem Fios
-Comment=Transmitir áudio do PC para o telemóvel ou usar o telemóvel como microfone via Wi-Fi
+Name=SinalLivre PC
+GenericName=Áudio e Vídeo Sem Fios
+Comment=Transmitir áudio e vídeo do PC para o telemóvel ou usar o telemóvel como microfone via Wi-Fi
 Exec=$BIN_DIR/audiobridge --gui
 Icon=$INSTALLED_ICON
 Terminal=false
@@ -224,7 +224,7 @@ EOF
         echo "[✓] Ícone clicável criado na Área de Trabalho: $desktop_shortcut"
     fi
 
-    echo "[✓] AudioBridge instalado com sucesso!"
+    echo "[✓] SinalLivre instalado com sucesso!"
     echo "    Aplicação : $desktop_file"
     echo "    Comando   : $BIN_DIR/audiobridge"
     echo "    Ícone     : $INSTALLED_ICON"
@@ -250,7 +250,7 @@ uninstall_desktop_files() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
     fi
-    echo "[✓] AudioBridge removido do sistema."
+    echo "[✓] SinalLivre removido do sistema."
 }
 
 if [[ "$MODE" == "install" ]]; then
@@ -1569,7 +1569,7 @@ class LinuxAudioBridgeEngine:
 def run_cli_headless():
     engine = LinuxAudioBridgeEngine()
     print("==============================================================")
-    print("  AudioBridge Linux — PC -> Telemóvel(is)")
+    print("  SinalLivre Linux — PC -> Telemóvel(is)")
     print(f"  Conteúdo    : {engine.content_label()}")
     print(f"  IP(s) do PC : {engine.all_ips_text()}")
     if engine.content_mode in ("audio", "audio_video"):
@@ -1612,7 +1612,7 @@ def run_interactive_cli():
     content_cycle = ["audio", "audio_video", "video"]
     while True:
         print("\n==============================================================")
-        print("  AudioBridge Linux — Modo Interactivo")
+        print("  SinalLivre Linux — Modo Interactivo")
         print(f"  Estado      : {'ACTIVO' if engine.running else 'PARADO'}")
         if engine.mode == "serve":
             print(f"  Modo        : PC -> Telemóvel ({engine.content_label()})")
@@ -1678,11 +1678,11 @@ def run_gtk_gui():
         except Exception:
             continue
 
-    win = Gtk.Window(title="AudioBridge PC")
+    win = Gtk.Window(title="SinalLivre PC")
     win.set_default_size(440, 500)
     win.set_border_width(14)
     try:
-        win.set_wmclass("audiobridge", "AudioBridge PC")
+        win.set_wmclass("audiobridge", "SinalLivre PC")
     except Exception:
         pass
     if os.path.exists(icon_path):
@@ -1695,7 +1695,7 @@ def run_gtk_gui():
     win.add(vbox)
 
     header = Gtk.Label()
-    header.set_markup("<b>AudioBridge PC</b>  —  Áudio &amp; Vídeo Wi-Fi para Android")
+    header.set_markup("<b>SinalLivre PC</b>  —  Áudio &amp; Vídeo Wi-Fi para Android")
     header.set_xalign(0)
     vbox.pack_start(header, False, False, 0)
 
@@ -1952,7 +1952,7 @@ def run_gtk_gui():
                 status_icon = Gtk.StatusIcon.new_from_file(icon_path)
             else:
                 status_icon = Gtk.StatusIcon.new_from_icon_name("audio-speakers")
-            status_icon.set_tooltip_text("AudioBridge PC")
+            status_icon.set_tooltip_text("SinalLivre PC")
             status_icon.connect("activate", lambda _i: (win.hide() if win.get_visible() else (win.show_all(), win.present())))
             status_icon.connect("popup-menu", lambda _i, btn, t: tray_menu.popup(None, None, None, None, btn, t))
             has_tray = True
@@ -1977,7 +1977,7 @@ def run_tk_gui():
     from tkinter import ttk
 
     root = tk.Tk()
-    root.title("AudioBridge PC")
+    root.title("SinalLivre PC")
     root.geometry("450x480")
 
     ip_var = tk.StringVar()
@@ -2016,7 +2016,7 @@ def run_tk_gui():
     frame = ttk.Frame(root, padding=12)
     frame.pack(fill="both", expand=True)
 
-    ttk.Label(frame, text="AudioBridge PC", font=("Sans", 12, "bold")).pack(anchor="w")
+    ttk.Label(frame, text="SinalLivre PC", font=("Sans", 12, "bold")).pack(anchor="w")
     ip_row = ttk.Frame(frame)
     ip_row.pack(fill="x", pady=(8, 2))
     ttk.Label(ip_row, textvariable=ip_var, font=("Monospace", 10, "bold")).pack(side="left")
@@ -2085,7 +2085,7 @@ fi
 
 if [[ "$MODE" == "mic" ]]; then
     echo "=============================================================="
-    echo "  AudioBridge Linux — Microfone sem fios (Telemóvel -> PC)"
+    echo "  SinalLivre Linux — Microfone sem fios (Telemóvel -> PC)"
     echo "  IP(s) do PC : $(get_local_ips)"
     echo "  Porta UDP   : $PORT"
     echo "=============================================================="
@@ -2239,7 +2239,7 @@ if [[ -z "$MONITOR_SOURCE" ]]; then
 fi
 
 echo "=============================================================="
-echo "  AudioBridge Linux — PC -> Telemóvel(is) (parec nativo)"
+echo "  SinalLivre Linux — PC -> Telemóvel(is) (parec nativo)"
 echo "  Fonte       : $MONITOR_SOURCE"
 echo "  IP(s) do PC : $(get_local_ips)"
 echo "  Porta TCP   : $PORT"

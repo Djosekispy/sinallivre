@@ -115,7 +115,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     val isPublicMode: StateFlow<Boolean> = _isPublicMode.asStateFlow()
 
     private val _channelName = MutableStateFlow(
-        prefs.getString("pref_channel_name", "Canal AudioBridge") ?: "Canal AudioBridge"
+        prefs.getString("pref_channel_name", "Canal SinalLivre") ?: "Canal SinalLivre"
     )
     val channelName: StateFlow<String> = _channelName.asStateFlow()
 

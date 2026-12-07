@@ -393,7 +393,7 @@ private fun LocalIpCard(
             .clip(RoundedCornerShape(16.dp))
             .clickable {
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("IP AudioBridge", localIp)
+                val clip = ClipData.newPlainText("IP SinalLivre", localIp)
                 clipboard.setPrimaryClip(clip)
                 Toast.makeText(context, "IP copiado", Toast.LENGTH_SHORT).show()
             }

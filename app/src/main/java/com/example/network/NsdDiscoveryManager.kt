@@ -127,7 +127,7 @@ class NsdDiscoveryManager(context: Context) {
         stopAnnouncement()
 
         val serviceInfo = NsdServiceInfo().apply {
-            serviceName = channelName.ifBlank { "Canal AudioBridge" }
+            serviceName = channelName.ifBlank { "Canal SinalLivre" }
             serviceType = SERVICE_TYPE_PHONE
             setPort(port)
         }

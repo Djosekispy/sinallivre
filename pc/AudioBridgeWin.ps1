@@ -1357,12 +1357,12 @@ namespace AudioBridgeWin
             _inactiveIcon = CreateTrayIcon(false);
 
             _menu = new ContextMenuStrip();
-            _statusItem = new ToolStripMenuItem("AudioBridge PC") { Enabled = false };
+            _statusItem = new ToolStripMenuItem("SinalLivre PC") { Enabled = false };
             _ipItem = new ToolStripMenuItem("Copiar IP: " + _primaryIp);
             _ipItem.Click += delegate
             {
                 try { Clipboard.SetText(_primaryIp); } catch { }
-                _notifyIcon.ShowBalloonTip(1500, "AudioBridge PC", "IP copiado: " + _primaryIp, ToolTipIcon.Info);
+                _notifyIcon.ShowBalloonTip(1500, "SinalLivre PC", "IP copiado: " + _primaryIp, ToolTipIcon.Info);
             };
 
             _toggleItem = new ToolStripMenuItem("Parar");
@@ -1427,7 +1427,7 @@ namespace AudioBridgeWin
             _notifyIcon = new NotifyIcon
             {
                 Icon = _activeIcon,
-                Text = "AudioBridge PC (" + _primaryIp + ")",
+                Text = "SinalLivre PC (" + _primaryIp + ")",
                 ContextMenuStrip = _menu,
                 Visible = true
             };
@@ -1448,7 +1448,7 @@ namespace AudioBridgeWin
 
             _engine.Start();
             UpdateUi();
-            _notifyIcon.ShowBalloonTip(2500, "AudioBridge PC activo", "IP: " + _primaryIp + " | Clique no icone para opcoes.", ToolTipIcon.Info);
+            _notifyIcon.ShowBalloonTip(2500, "SinalLivre PC activo", "IP: " + _primaryIp + " | Clique no icone para opcoes.", ToolTipIcon.Info);
         }
 
         private void SwitchMode(BridgeMode newMode)
@@ -1577,7 +1577,7 @@ namespace AudioBridgeWin
             }
 
             _statusItem.Text = statusStr;
-            string trayText = "AudioBridge: " + statusStr;
+            string trayText = "SinalLivre: " + statusStr;
             _notifyIcon.Text = (trayText.Length > 63) ? trayText.Substring(0, 63) : trayText;
             _notifyIcon.Icon = running ? _activeIcon : _inactiveIcon;
         }
@@ -1681,7 +1681,7 @@ if ([string]::IsNullOrEmpty($scriptDir)) { $scriptDir = (Get-Location).Path }
 if ($NoTray) {
     $ips = [AudioBridgeWin.AudioBridgeEngine]::GetLocalIPv4Addresses()
     Write-Host ""
-    Write-Host "AudioBridge PC (Modo Consola | Conteudo: $Content) | IP(s): $($ips -join ', ') | Audio: $Port | Video: $VideoPort" -ForegroundColor Cyan
+    Write-Host "SinalLivre PC (Modo Consola | Conteudo: $Content) | IP(s): $($ips -join ', ') | Audio: $Port | Video: $VideoPort" -ForegroundColor Cyan
     [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $VideoPort, $Content, $Name, $MicMode.IsPresent, $scriptDir)
 } else {
     [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $VideoPort, $Content, $Name, $MicMode.IsPresent, $scriptDir)
