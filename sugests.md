@@ -19,6 +19,27 @@ Este documento reúne as tarefas em aberto e melhorias planeadas para o **SinalL
     - Exigir confirmação explícita no ecrã do telemóvel antes de aceitar qualquer sessão de controlo remoto.
 - [ ] **Elevação do Design da Aplicação (UI/UX Profissional)**
   - Refinar a identidade visual do **SinalLivre** em todos os separadores (*Emissor*, *Receptor*, *Canais*, *Recentes*): hierarquia tipográfica mais nítida, cartões e estados vazios mais elegantes, micro-animações fluidas, consistência entre tema claro e escuro e ícones personalizados para a nova marca.
+- [ ] **Modo TV / Monitorização de Sala no PC (PC → PC — Apoio a Provas Práticas)**
+  - Receptor no computador capaz de listar vários PCs emissores na mesma rede, alternar rapidamente entre eles para ver o ecrã e ouvir o áudio do sistema ou do microfone de cada máquina *(ver detalhes estruturados na secção abaixo)*.
+
+---
+
+## 📺 Modo TV e Monitorização de Sala (PC → PC)
+
+Funcionalidade pensada para **laboratórios, aulas e provas práticas**, permitindo que um computador central (ex.: **PC do professor**) acompanhe vários computadores na rede local sem depender de internet:
+
+- [ ] **Lista de Dispositivos Activos & Troca Rápida ("Modo TV / Zapping")**
+  - Descobrir automaticamente todos os computadores a partilhar na sub-rede (identificados por nome do aluno/posto, ex.: `PC-01`, `Ana-Laptop`), permitindo ao supervisor alternar de um computador para outro com 1 clique ou pelas setas do teclado.
+- [ ] **Visualização de Ecrã + Selecção de Áudio (Sistema ou Microfone)**
+  - Ao seleccionar um computador na lista, abrir a transmissão de vídeo do ecrã e permitir alternar ou misturar o áudio recebido entre **Som do Sistema** (vídeos, notificações, chamadas), **Microfone do PC** ou **Silenciado** (apenas observar o ecrã).
+- [ ] **Modo Mosaico / Grelha de Miniaturas (Opcional)**
+  - Exibir uma grelha com pré-visualizações leves (ex.: 1–2 FPS para poupar largura de banda da rede escolar) de vários computadores ao mesmo tempo, abrindo em ecrã inteiro ao clicar num posto específico.
+- [ ] **Controlo de Banda e Latência por Rede Local**
+  - Iniciar stream de vídeo em alta fluidez apenas para o computador que o professor está a ver em foco (ou em baixa taxa para a grelha), evitando saturar o router quando há 15–30 computadores ligados.
+- [ ] **Segurança, Privacidade e Código de Sala**
+  - **Código de Sala / PIN do Supervisor**: Impedir que qualquer computador aleatório ou outro aluno veja os ecrãs dos colegas — apenas o PC receptor autenticado com o PIN da prova pode ligar-se aos emissores.
+  - **Indicador Visível no PC do Estudante**: Exibir sempre um ícone/aviso discreto na barra de tarefas a indicar que o ecrã e/ou áudio estão a ser partilhados durante a sessão, garantindo transparência.
+  - **Captura de Evidência Pontual (Snapshot)**: Botão rápido para o professor guardar uma imagem do ecrã observado (com nome do posto e hora) em caso de detecção de fraude.
 
 ---
 
