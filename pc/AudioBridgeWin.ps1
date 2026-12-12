@@ -1071,9 +1071,11 @@ namespace AudioBridgeWin
             if (jpegCodec == null) return;
 
             EncoderParameters encParams = new EncoderParameters(1);
-            encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 62L);
+            long adaptiveQuality = 62L;
+            int targetIntervalMs = 45;
+            encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, adaptiveQuality);
 
-            Console.WriteLine("[OK] Captura de ecra nativa GDI+ activa (JPEG ~18 fps)");
+            Console.WriteLine("[OK] Captura de ecra nativa GDI+ activa (JPEG adaptativo)");
             Stopwatch sw = new Stopwatch();
             MemoryStream ms = new MemoryStream(131072);
 
@@ -1114,7 +1116,23 @@ namespace AudioBridgeWin
                         }
                     }
 
-                    int sleepMs = 55 - (int)sw.ElapsedMilliseconds;
+                    long elapsedMs = sw.ElapsedMilliseconds;
+                    if (elapsedMs > 58 && adaptiveQuality > 42L)
+                    {
+                        adaptiveQuality = 42L;
+                        targetIntervalMs = 75;
+                        encParams.Param[0].Dispose();
+                        encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, adaptiveQuality);
+                    }
+                    else if (elapsedMs < 24 && adaptiveQuality < 64L)
+                    {
+                        adaptiveQuality = 64L;
+                        targetIntervalMs = 45;
+                        encParams.Param[0].Dispose();
+                        encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, adaptiveQuality);
+                    }
+
+                    int sleepMs = targetIntervalMs - (int)elapsedMs;
                     if (sleepMs > 0) Thread.Sleep(sleepMs);
                 }
             }
@@ -1729,6 +1747,7 @@ namespace AudioBridgeWin
         {
             Process ffProc = null;
             Thread ffThread = null;
+            string ffCodec = null;
 
             Action closeFfmpeg = delegate()
             {
@@ -1736,6 +1755,7 @@ namespace AudioBridgeWin
                 Thread th = ffThread;
                 ffProc = null;
                 ffThread = null;
+                ffCodec = null;
                 if (proc != null)
                 {
                     try { proc.StandardInput.Close(); } catch { }
@@ -1748,16 +1768,17 @@ namespace AudioBridgeWin
                 }
             };
 
-            Func<bool> ensureFfmpeg = delegate()
+            Func<string, bool> ensureFfmpeg = delegate(string codecFmt)
             {
-                if (ffProc != null && !ffProc.HasExited) return true;
+                if (ffProc != null && !ffProc.HasExited && ffCodec == codecFmt) return true;
                 if (ffProc != null) closeFfmpeg();
                 string ffPath = FindFfmpeg(scriptDir);
                 if (ffPath == null) return false;
+                ffCodec = codecFmt;
                 var psi = new ProcessStartInfo
                 {
                     FileName = ffPath,
-                    Arguments = "-hide_banner -loglevel error -fflags nobuffer+flush_packets -flags low_delay -probesize 32 -analyzeduration 0 -f h264 -i pipe:0 -f image2pipe -vcodec mjpeg -q:v 5 pipe:1",
+                    Arguments = "-hide_banner -loglevel error -fflags nobuffer+flush_packets -flags low_delay -probesize 32 -analyzeduration 0 -f " + codecFmt + " -i pipe:0 -f image2pipe -vcodec mjpeg -q:v 5 pipe:1",
                     UseShellExecute = false,
                     RedirectStandardInput = true,
                     RedirectStandardOutput = true,
@@ -1851,7 +1872,11 @@ namespace AudioBridgeWin
                     byte[] payload = ReadExact(stream, length, isActive);
                     if (payload == null) break;
 
-                    if (magic == "ABJP")
+                    if (magic == "ABTS")
+                    {
+                        continue;
+                    }
+                    else if (magic == "ABJP")
                     {
                         onJpeg(payload);
                     }
@@ -1859,11 +1884,12 @@ namespace AudioBridgeWin
                     {
                         closeFfmpeg();
                     }
-                    else if (magic == "ABH4")
+                    else if (magic == "ABH4" || magic == "ABH5")
                     {
-                        if (!ensureFfmpeg())
+                        string codecFmt = (magic == "ABH5") ? "hevc" : "h264";
+                        if (!ensureFfmpeg(codecFmt))
                         {
-                            if (onStatus != null) onStatus("Instale ffmpeg.exe para H.264 ou aguarde JPEG.");
+                            if (onStatus != null) onStatus("Instale ffmpeg.exe para video ou aguarde JPEG.");
                             break;
                         }
                         try
@@ -1875,7 +1901,7 @@ namespace AudioBridgeWin
                         catch
                         {
                             closeFfmpeg();
-                            if (ensureFfmpeg())
+                            if (ensureFfmpeg(codecFmt))
                             {
                                 try
                                 {
@@ -2246,7 +2272,7 @@ namespace AudioBridgeWin
                 _client = client;
                 _stream = netStream;
             }
-            string caps = (VideoStreamDecoder.FindFfmpeg(_scriptDir) != null) ? "CAPS:H264\n" : "CAPS:JPEG\n";
+            string caps = (VideoStreamDecoder.FindFfmpeg(_scriptDir) != null) ? "CAPS:H264,HEVC,TS\n" : "CAPS:JPEG,TS\n";
             try
             {
                 client.NoDelay = true;

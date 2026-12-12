@@ -94,6 +94,7 @@ enum class VideoScaleMode {
 @Composable
 fun CinemaVideoPlayer(
     pcIp: String,
+    sourceTitle: String = "Ecrã do computador",
     videoWidth: Int,
     videoHeight: Int,
     videoFramesCount: Long,
@@ -369,7 +370,7 @@ fun CinemaVideoPlayer(
                                 }
 
                                 Text(
-                                    text = "Ecrã do computador",
+                                    text = sourceTitle,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color.White,
@@ -549,6 +550,7 @@ fun CinemaVideoPlayer(
 @Composable
 fun PcVideoMiniCard(
     pcIp: String,
+    sourceTitle: String = "Ecrã do computador",
     videoWidth: Int,
     videoHeight: Int,
     videoFramesCount: Long,
@@ -603,7 +605,7 @@ fun PcVideoMiniCard(
                     .padding(10.dp)
             ) {
                 Text(
-                    text = "Ecrã do computador",
+                    text = sourceTitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

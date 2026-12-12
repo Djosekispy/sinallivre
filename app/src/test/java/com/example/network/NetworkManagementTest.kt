@@ -198,5 +198,22 @@ class NetworkManagementTest {
 
         vm.clearRecentConnections(RecentConnectionType.entries.toSet())
         assertTrue(vm.recentConnections.value.isEmpty())
+
+        // Preferência HEVC persiste entre instâncias do ViewModel e seleccionar canal PHONE muda para Emissor
+        assertFalse(vm.preferHevc.value)
+        vm.setPreferHevc(true)
+        assertTrue(vm.preferHevc.value)
+        val reloadedVm = AudioBridgeViewModel(app)
+        assertTrue(reloadedVm.preferHevc.value)
+
+        reloadedVm.selectDiscoveredChannel(
+            DiscoveredChannel(name = "Telemovel-Sala", ip = "192.168.1.95", port = 5000, source = ChannelSource.PHONE)
+        )
+        assertEquals(AppMode.SENDER, reloadedVm.selectedMode.value)
+        assertEquals("192.168.1.95", reloadedVm.targetIp.value)
+        assertEquals(RecentConnectionType.PHONE_TARGET, reloadedVm.recentConnections.value.first().type)
+
+        reloadedVm.setPreferHevc(false)
+        reloadedVm.clearRecentConnections(RecentConnectionType.entries.toSet())
     }
 }

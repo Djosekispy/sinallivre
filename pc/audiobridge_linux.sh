@@ -1975,16 +1975,31 @@ def recv_exact(sock, n, stop_event=None):
     return bytes(buf)
 
 
+def ffmpeg_supports_hevc():
+    if not shutil.which("ffmpeg"):
+        return False
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-decoders"],
+            capture_output=True, text=True, timeout=2.0
+        )
+        return " hevc " in (res.stdout or "")
+    except Exception:
+        return False
+
+
 def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=""):
     ffmpeg_proc = None
     ffmpeg_thread = None
+    ffmpeg_codec = None
 
     def close_ffmpeg():
-        nonlocal ffmpeg_proc, ffmpeg_thread
+        nonlocal ffmpeg_proc, ffmpeg_thread, ffmpeg_codec
         proc = ffmpeg_proc
         th = ffmpeg_thread
         ffmpeg_proc = None
         ffmpeg_thread = None
+        ffmpeg_codec = None
         if proc is not None:
             try:
                 if proc.stdin:
@@ -2010,9 +2025,9 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             except Exception:
                 pass
 
-    def start_ffmpeg():
-        nonlocal ffmpeg_proc, ffmpeg_thread
-        if ffmpeg_proc is not None and ffmpeg_proc.poll() is None:
+    def start_ffmpeg(codec_fmt="h264"):
+        nonlocal ffmpeg_proc, ffmpeg_thread, ffmpeg_codec
+        if ffmpeg_proc is not None and ffmpeg_proc.poll() is None and ffmpeg_codec == codec_fmt:
             return True
         if ffmpeg_proc is not None:
             close_ffmpeg()
@@ -2022,7 +2037,7 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             "ffmpeg", "-hide_banner", "-loglevel", "error",
             "-fflags", "nobuffer+flush_packets", "-flags", "low_delay",
             "-probesize", "32", "-analyzeduration", "0",
-            "-f", "h264", "-i", "pipe:0",
+            "-f", codec_fmt, "-i", "pipe:0",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
         ]
         try:
@@ -2034,8 +2049,10 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
                 bufsize=0,
             )
             ffmpeg_proc = proc
+            ffmpeg_codec = codec_fmt
         except Exception:
             ffmpeg_proc = None
+            ffmpeg_codec = None
             return False
 
         def stdout_reader(target_proc):
@@ -2086,21 +2103,25 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             payload = recv_exact(conn, length, stop_event)
             if payload is None:
                 break
-            if magic == b"ABJP":
+            if magic == b"ABTS":
+                # Timestamp A/V sync do emissor (8 bytes)
+                continue
+            elif magic == b"ABJP":
                 on_jpeg(payload)
             elif magic == b"ABRS":
                 close_ffmpeg()
-            elif magic == b"ABH4":
-                if not start_ffmpeg():
+            elif magic in (b"ABH4", b"ABH5"):
+                codec_fmt = "hevc" if magic == b"ABH5" else "h264"
+                if not start_ffmpeg(codec_fmt):
                     if on_status:
-                        on_status("Instale 'ffmpeg' para descodificar H.264 ou aguarde JPEG.")
+                        on_status("Instale 'ffmpeg' para descodificar vídeo ou aguarde JPEG.")
                     break
                 try:
                     ffmpeg_proc.stdin.write(payload)
                     ffmpeg_proc.stdin.flush()
                 except Exception:
                     close_ffmpeg()
-                    if start_ffmpeg():
+                    if start_ffmpeg(codec_fmt):
                         try:
                             ffmpeg_proc.stdin.write(payload)
                             ffmpeg_proc.stdin.flush()
@@ -2397,7 +2418,12 @@ class PhoneScreenViewerWindow:
         with self._conn_lock:
             self._conn = conn
         has_ff = shutil.which("ffmpeg") is not None
-        caps_line = b"CAPS:H264\n" if has_ff else b"CAPS:JPEG\n"
+        if has_ff and ffmpeg_supports_hevc():
+            caps_line = b"CAPS:H264,HEVC,TS\n"
+        elif has_ff:
+            caps_line = b"CAPS:H264,TS\n"
+        else:
+            caps_line = b"CAPS:JPEG,TS\n"
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.sendall(caps_line)

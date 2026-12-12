@@ -91,6 +91,12 @@ class AudioSenderService : Service() {
         private val _videoFramesSentCount = MutableStateFlow(0L)
         val videoFramesSentCount: StateFlow<Long> = _videoFramesSentCount.asStateFlow()
 
+        private val _videoQualityLabel = MutableStateFlow("Estável")
+        val videoQualityLabel: StateFlow<String> = _videoQualityLabel.asStateFlow()
+
+        private val _activeVideoCodecLabel = MutableStateFlow("H.264")
+        val activeVideoCodecLabel: StateFlow<String> = _activeVideoCodecLabel.asStateFlow()
+
         private val _remoteControlActive = MutableStateFlow(false)
         val remoteControlActive: StateFlow<Boolean> = _remoteControlActive.asStateFlow()
 
@@ -153,6 +159,12 @@ class AudioSenderService : Service() {
         serviceScope.launch {
             streamer.framesSentCount.collect { _videoFramesSentCount.value = it }
         }
+        serviceScope.launch {
+            streamer.qualityTier.collect { _videoQualityLabel.value = it.labelPt }
+        }
+        serviceScope.launch {
+            streamer.activeCodecLabel.collect { _activeVideoCodecLabel.value = it }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -192,9 +204,10 @@ class AudioSenderService : Service() {
             val targetPort = intent.getIntExtra(AudioConstants.EXTRA_TARGET_PORT, AudioConstants.DEFAULT_PORT)
             val videoPort = intent.getIntExtra(AudioConstants.EXTRA_VIDEO_PORT, AudioConstants.DEFAULT_VIDEO_PORT)
             val remoteEnabled = intent.getBooleanExtra(AudioConstants.EXTRA_REMOTE_CONTROL_ENABLED, false)
+            val preferHevc = intent.getBooleanExtra(AudioConstants.EXTRA_PREFER_HEVC, false)
 
             if (targetIp.isBlank()) {
-                _errorMessage.value = "Escolha um computador ou endereço de destino."
+                _errorMessage.value = "Escolha um computador ou telemóvel de destino."
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -209,6 +222,7 @@ class AudioSenderService : Service() {
                 targetIp = targetIp,
                 targetPort = targetPort,
                 videoPort = videoPort,
+                preferHevc = preferHevc,
                 sourceType = _audioSourceType.value,
                 mediaMode = _phoneMediaMode.value
             )
@@ -402,6 +416,7 @@ class AudioSenderService : Service() {
         targetIp: String,
         targetPort: Int,
         videoPort: Int,
+        preferHevc: Boolean,
         sourceType: AudioSourceType,
         mediaMode: PhoneMediaMode
     ) {
@@ -452,7 +467,7 @@ class AudioSenderService : Service() {
                 if (mediaMode != PhoneMediaMode.AUDIO && projection != null) {
                     val primaryVideoIp = targetIps.firstOrNull { !it.endsWith(".255") && it != "255.255.255.255" }
                     if (primaryVideoIp == null) {
-                        _errorMessage.value = "Escolha um computador para partilhar o ecrã."
+                        _errorMessage.value = "Escolha um dispositivo específico para partilhar o ecrã."
                         cleanupResources()
                         stopSelf()
                         return@launch
@@ -460,7 +475,8 @@ class AudioSenderService : Service() {
                     screenCaptureStreamer?.start(
                         mediaProjection = projection,
                         targetIp = primaryVideoIp,
-                        videoPort = videoPort
+                        videoPort = videoPort,
+                        preferHevc = preferHevc
                     )
                 }
 

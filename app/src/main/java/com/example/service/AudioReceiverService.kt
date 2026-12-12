@@ -26,6 +26,7 @@ import com.example.audio.AudioConstants
 import com.example.audio.AudioPcmUtils
 import com.example.audio.JitterBuffer
 import com.example.audio.PcMediaMode
+import com.example.video.AvSyncController
 import com.example.video.VideoStreamReceiver
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -71,8 +72,12 @@ class AudioReceiverService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     private val jitterBuffer = JitterBuffer()
+    private val avSyncController = AvSyncController()
     private val isTcpStreamingActive = AtomicBoolean(false)
-    private val videoReceiver by lazy { VideoStreamReceiver(::createTcpSocketForIp) }
+    private val videoReceiver by lazy { VideoStreamReceiver(::createTcpSocketForIp, avSyncController) }
+
+    @Volatile
+    private var latestUdpAudioSenderTsMs: Long = -1L
 
     companion object {
         private const val TAG = "AudioReceiverService"
@@ -189,7 +194,13 @@ class AudioReceiverService : Service() {
         if (action == AudioConstants.ACTION_START_RECEIVER) {
             val listenPort = intent.getIntExtra(AudioConstants.EXTRA_LISTEN_PORT, AudioConstants.DEFAULT_PORT)
             val pcIp = intent.getStringExtra(AudioConstants.EXTRA_PC_IP)?.trim().orEmpty()
-            val videoPort = intent.getIntExtra(AudioConstants.EXTRA_VIDEO_PORT, AudioConstants.DEFAULT_VIDEO_PORT)
+            val defaultVideoPort = if (pcIp.isNotEmpty()) {
+                AudioConstants.DEFAULT_VIDEO_PORT
+            } else {
+                AudioConstants.DEFAULT_PHONE_SCREEN_PORT
+            }
+            val videoPort = intent.getIntExtra(AudioConstants.EXTRA_VIDEO_PORT, defaultVideoPort)
+            val preferHevc = intent.getBooleanExtra(AudioConstants.EXTRA_PREFER_HEVC, false)
             val pcMediaMode = intent.getStringExtra(AudioConstants.EXTRA_PC_MEDIA_MODE)?.let { raw ->
                 runCatching { PcMediaMode.valueOf(raw) }.getOrNull()
             } ?: PcMediaMode.AUDIO
@@ -210,7 +221,7 @@ class AudioReceiverService : Service() {
             if (pcIp.isNotEmpty()) {
                 startPcClientReceiver(pcIp, listenPort, pcMediaMode, videoPort)
             } else {
-                startLocalNetworkReceiver(listenPort)
+                startLocalNetworkReceiver(listenPort, videoPort, preferHevc)
             }
             AudioBridgeTileService.requestTileRefresh(this)
         }
@@ -239,6 +250,7 @@ class AudioReceiverService : Service() {
             isPcMode && _activePcMediaMode.value == PcMediaMode.VIDEO -> "A ver o computador"
             isPcMode && _activePcMediaMode.value == PcMediaMode.AUDIO_VIDEO -> "A receber som e ecrã do computador"
             isPcMode -> "Ligado ao computador"
+            _isVideoReceiving.value -> "A receber ecrã e som"
             else -> "Pronto a receber"
         }
     }
@@ -468,6 +480,7 @@ class AudioReceiverService : Service() {
         }
 
         pcClientJob = serviceScope.launch {
+            avSyncController.reset()
             val videoConnected = CompletableDeferred<Boolean>()
             val videoEnded = CompletableDeferred<Unit>()
             val audioConnectedFlag = AtomicBoolean(false)
@@ -476,6 +489,7 @@ class AudioReceiverService : Service() {
                 pcIp = pcIp,
                 videoPort = videoPort,
                 connectTimeoutMs = if (mediaMode == PcMediaMode.AUDIO) 1500 else 4000,
+                hasAudio = mediaMode != PcMediaMode.VIDEO,
                 onConnected = {
                     _isConnecting.value = false
                     _activePcMediaMode.value = if (audioConnectedFlag.get() && track != null) {
@@ -604,14 +618,20 @@ class AudioReceiverService : Service() {
     }
 
     /**
-     * Modo 2: Escuta na rede local em UDP (outro telemóvel ou PC) e TCP (PC via Wi-Fi/USB).
+     * Modo 2: Escuta na rede local em UDP (outro telemóvel ou PC), TCP áudio e TCP vídeo (Telemóvel -> Telemóvel).
      */
-    private fun startLocalNetworkReceiver(port: Int) {
+    private fun startLocalNetworkReceiver(
+        port: Int,
+        videoPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT,
+        preferHevc: Boolean = false
+    ) {
         stopReceiverResourcesOnly()
         _errorMessage.value = null
         _totalReceivedCount.value = 0
         _isConnecting.value = false
+        latestUdpAudioSenderTsMs = -1L
         jitterBuffer.reset()
+        avSyncController.reset()
 
         val track = createAndStartAudioTrack()
         if (track == null) {
@@ -638,6 +658,18 @@ class AudioReceiverService : Service() {
 
         _isReceiving.value = true
 
+        // Servidor de vídeo TCP na porta 5003 para receber partilha de ecrã de outro telemóvel
+        videoReceiver.startTcpServer(
+            videoPort = videoPort,
+            preferHevc = preferHevc,
+            hasAudio = true,
+            onClientConnected = { updateNotification() },
+            onClientDisconnected = {
+                avSyncController.reset()
+                updateNotification()
+            }
+        )
+
         // Thread UDP: recebe pacotes AudioBridge com cabeçalho de 8 bytes
         receiveJob = serviceScope.launch {
             val buffer = ByteArray(8192)
@@ -657,6 +689,7 @@ class AudioReceiverService : Service() {
                                 val payload = ByteArray(payloadSize)
                                 System.arraycopy(buffer, AudioConstants.HEADER_SIZE_BYTES, payload, 0, payloadSize)
 
+                                latestUdpAudioSenderTsMs = timestampMs.toLong()
                                 jitterBuffer.offer(seq, timestampMs, payload)
 
                                 _latencyMs.value = jitterBuffer.currentLatencyMs.get()
@@ -692,6 +725,11 @@ class AudioReceiverService : Service() {
 
                 val pcmData = jitterBuffer.pollNextPayload()
                 if (pcmData.isNotEmpty()) {
+                    val senderTs = latestUdpAudioSenderTsMs
+                    if (senderTs > 0L) {
+                        val playoutLag = jitterBuffer.currentLatencyMs.get() + 28L
+                        avSyncController.onAudioTimestamp(senderTs, System.currentTimeMillis(), playoutLag)
+                    }
                     track.write(pcmData, 0, pcmData.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
@@ -783,6 +821,8 @@ class AudioReceiverService : Service() {
         _isReceiving.value = false
         _isConnecting.value = false
         isTcpStreamingActive.set(false)
+        latestUdpAudioSenderTsMs = -1L
+        avSyncController.reset()
         videoReceiver.stop()
 
         receiveJob?.cancel()

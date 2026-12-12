@@ -315,11 +315,16 @@ fun AudioBridgeApp(
     val videoFramesCount by viewModel.videoFramesCount.collectAsStateWithLifecycle()
     val activePcMediaMode by viewModel.activePcMediaMode.collectAsStateWithLifecycle()
 
+    val videoQualityLabel by viewModel.videoQualityLabel.collectAsStateWithLifecycle()
+    val activeVideoCodecLabel by viewModel.activeVideoCodecLabel.collectAsStateWithLifecycle()
+    val preferHevc by viewModel.preferHevc.collectAsStateWithLifecycle()
+
     var isVideoMinimized by remember { mutableStateOf(false) }
 
-    val hasActiveVideoStream = isReceiving &&
-        receiverSourceType == ReceiverSourceType.COMPUTER &&
-        (isVideoReceiving || activePcMediaMode != PcMediaMode.AUDIO)
+    val hasActiveVideoStream = isReceiving && (
+        isVideoReceiving ||
+            (receiverSourceType == ReceiverSourceType.COMPUTER && activePcMediaMode != PcMediaMode.AUDIO)
+        )
 
     LaunchedEffect(hasActiveVideoStream) {
         if (!hasActiveVideoStream) {
@@ -327,15 +332,28 @@ fun AudioBridgeApp(
         }
     }
 
+    val videoSourceTitle = if (receiverSourceType == ReceiverSourceType.COMPUTER) {
+        "Ecrã do computador"
+    } else {
+        "Ecrã do telemóvel"
+    }
+
+    val hasAudioInVideoPlayer = if (receiverSourceType == ReceiverSourceType.COMPUTER) {
+        activePcMediaMode != PcMediaMode.VIDEO
+    } else {
+        true
+    }
+
     val isImmersiveVideoPlayer = selectedMode == AppMode.RECEIVER && hasActiveVideoStream && !isVideoMinimized
 
     if (isImmersiveVideoPlayer) {
         CinemaVideoPlayer(
             pcIp = pcIp,
+            sourceTitle = videoSourceTitle,
             videoWidth = videoWidth,
             videoHeight = videoHeight,
             videoFramesCount = videoFramesCount,
-            hasAudio = activePcMediaMode != PcMediaMode.VIDEO,
+            hasAudio = hasAudioInVideoPlayer,
             isDarkTheme = isDarkTheme,
             onStopClick = onRequestStopReceiver,
             onMinimize = { isVideoMinimized = true },
@@ -456,18 +474,23 @@ fun AudioBridgeApp(
                         audioPeakLevel = senderPeakLevel,
                         packetsSentCount = senderPacketsCount,
                         videoFramesSentCount = videoFramesSentCount,
+                        videoQualityLabel = videoQualityLabel,
+                        activeVideoCodecLabel = activeVideoCodecLabel,
                         errorMessage = senderError,
                         audioSourceType = audioSourceType,
                         phoneMediaMode = phoneMediaMode,
                         remoteControlEnabled = remoteControlEnabled,
                         remoteControlActive = remoteControlActive,
                         isAccessibilityEnabled = isAccessibilityEnabled,
+                        preferHevc = preferHevc,
+                        hasHevcEncoder = viewModel.hasHevcEncoder,
                         onIpChange = viewModel::setTargetIp,
                         onBroadcastClick = viewModel::setBroadcastTarget,
                         onQrScanned = viewModel::applyScannedQrTarget,
                         onAudioSourceChange = viewModel::setAudioSourceType,
                         onPhoneMediaModeChange = viewModel::setPhoneMediaMode,
                         onRemoteControlToggle = viewModel::setRemoteControlEnabled,
+                        onPreferHevcToggle = viewModel::setPreferHevc,
                         onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                         onToggleMute = viewModel::toggleSenderMute,
                         onStartClick = onRequestStartSender,
@@ -491,6 +514,9 @@ fun AudioBridgeApp(
                         videoHeight = videoHeight,
                         videoFramesCount = videoFramesCount,
                         activePcMediaMode = activePcMediaMode,
+                        preferHevc = preferHevc,
+                        hasHevcDecoder = viewModel.hasHevcDecoder,
+                        onPreferHevcToggle = viewModel::setPreferHevc,
                         onAttachVideoSurface = viewModel::attachVideoSurface,
                         onDetachVideoSurface = viewModel::detachVideoSurface,
                         onExpandVideoFullscreen = { isVideoMinimized = false },

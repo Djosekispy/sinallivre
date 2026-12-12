@@ -79,6 +79,9 @@ fun ReceiverScreen(
     videoHeight: Int = 0,
     videoFramesCount: Long = 0L,
     activePcMediaMode: PcMediaMode = PcMediaMode.AUDIO,
+    preferHevc: Boolean = false,
+    hasHevcDecoder: Boolean = false,
+    onPreferHevcToggle: (Boolean) -> Unit = {},
     onAttachVideoSurface: (Surface?) -> Unit = {},
     onDetachVideoSurface: (Surface) -> Unit = {},
     onExpandVideoFullscreen: () -> Unit = {},
@@ -95,7 +98,11 @@ fun ReceiverScreen(
     val isValidPcIp = NetworkUtils.isValidIpAddress(pcIp)
     val isActionEnabled = isReceiving || !isComputerMode || isValidPcIp
     val isActuallyReceiving = isReceiving && (packetsCount > 0 || videoFramesCount > 0 || isVideoReceiving)
-    val showVideoPreview = isComputerMode && isReceiving && (isVideoReceiving || activePcMediaMode != PcMediaMode.AUDIO)
+    val showVideoPreview = isReceiving && (
+        isVideoReceiving ||
+            (isComputerMode && activePcMediaMode != PcMediaMode.AUDIO)
+        )
+    val videoSourceTitle = if (isComputerMode) "Ecrã do computador" else "Ecrã do telemóvel"
     var showQrDialog by remember { mutableStateOf(false) }
 
     val statusColor by animateColorAsState(
@@ -114,6 +121,7 @@ fun ReceiverScreen(
         isActuallyReceiving && isComputerMode && isVideoReceiving ->
             "A receber som e ecrã"
         isActuallyReceiving && isComputerMode -> "A receber do computador"
+        isActuallyReceiving && isVideoReceiving -> "A receber ecrã e som"
         isActuallyReceiving -> "A receber som"
         isConnecting -> "A ligar ao computador..."
         isReceiving && isComputerMode && activePcMediaMode == PcMediaMode.VIDEO ->
@@ -226,6 +234,7 @@ fun ReceiverScreen(
 
             PcVideoMiniCard(
                 pcIp = pcIp,
+                sourceTitle = videoSourceTitle,
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
                 videoFramesCount = videoFramesCount,
@@ -301,6 +310,13 @@ fun ReceiverScreen(
                                     onChannelNameChange = onChannelNameChange
                                 )
                             }
+
+                            AnimatedVisibility(visible = hasHevcDecoder && !isReceiving) {
+                                ReceiverHevcOptionCard(
+                                    preferHevc = preferHevc,
+                                    onToggle = onPreferHevcToggle
+                                )
+                            }
                         }
 
                         Column(
@@ -368,6 +384,13 @@ fun ReceiverScreen(
                                 channelName = channelName,
                                 onPublicModeToggle = onPublicModeToggle,
                                 onChannelNameChange = onChannelNameChange
+                            )
+                        }
+
+                        AnimatedVisibility(visible = hasHevcDecoder && !isReceiving) {
+                            ReceiverHevcOptionCard(
+                                preferHevc = preferHevc,
+                                onToggle = onPreferHevcToggle
                             )
                         }
                     }
@@ -513,6 +536,50 @@ private fun VisibilityCard(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ReceiverHevcOptionCard(
+    preferHevc: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Alta eficiência (HEVC)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Poupa Wi-Fi ao receber ecrãs",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = preferHevc,
+                onCheckedChange = onToggle,
+                modifier = Modifier.testTag("receiver_hevc_switch")
+            )
         }
     }
 }

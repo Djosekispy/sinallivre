@@ -83,18 +83,23 @@ fun SenderScreen(
     audioPeakLevel: Float = 0f,
     packetsSentCount: Long = 0L,
     videoFramesSentCount: Long = 0L,
+    videoQualityLabel: String = "Estável",
+    activeVideoCodecLabel: String = "H.264",
     errorMessage: String?,
     audioSourceType: AudioSourceType,
     phoneMediaMode: PhoneMediaMode = PhoneMediaMode.AUDIO,
     remoteControlEnabled: Boolean = false,
     remoteControlActive: Boolean = false,
     isAccessibilityEnabled: Boolean = false,
+    preferHevc: Boolean = false,
+    hasHevcEncoder: Boolean = false,
     onIpChange: (String) -> Unit,
     onBroadcastClick: () -> Unit,
     onQrScanned: (ParsedQrTarget) -> Unit = {},
     onAudioSourceChange: (AudioSourceType) -> Unit,
     onPhoneMediaModeChange: (PhoneMediaMode) -> Unit = {},
     onRemoteControlToggle: (Boolean) -> Unit = {},
+    onPreferHevcToggle: (Boolean) -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit = {},
     onToggleMute: () -> Unit = {},
     onStartClick: () -> Unit,
@@ -290,6 +295,13 @@ fun SenderScreen(
                                     onOpenAccessibilitySettings = onOpenAccessibilitySettings
                                 )
                             }
+                            AnimatedVisibility(visible = phoneMediaMode != PhoneMediaMode.AUDIO && hasHevcEncoder) {
+                                HevcOptionCard(
+                                    enabled = !isTransmitting,
+                                    preferHevc = preferHevc,
+                                    onToggle = onPreferHevcToggle
+                                )
+                            }
                         }
 
                         Column(
@@ -317,6 +329,8 @@ fun SenderScreen(
                                     audioPeakLevel = audioPeakLevel,
                                     packetsSentCount = packetsSentCount,
                                     videoFramesSentCount = videoFramesSentCount,
+                                    videoQualityLabel = videoQualityLabel,
+                                    activeVideoCodecLabel = activeVideoCodecLabel,
                                     activeColor = activeGreen
                                 )
                             }
@@ -383,6 +397,14 @@ fun SenderScreen(
                             )
                         }
 
+                        AnimatedVisibility(visible = phoneMediaMode != PhoneMediaMode.AUDIO && hasHevcEncoder) {
+                            HevcOptionCard(
+                                enabled = !isTransmitting,
+                                preferHevc = preferHevc,
+                                onToggle = onPreferHevcToggle
+                            )
+                        }
+
                         StudioActionButton(
                             isActive = isTransmitting,
                             isEnabled = isValidIp,
@@ -406,6 +428,8 @@ fun SenderScreen(
                                 audioPeakLevel = audioPeakLevel,
                                 packetsSentCount = packetsSentCount,
                                 videoFramesSentCount = videoFramesSentCount,
+                                videoQualityLabel = videoQualityLabel,
+                                activeVideoCodecLabel = activeVideoCodecLabel,
                                 activeColor = activeGreen
                             )
                         }
@@ -684,12 +708,62 @@ private fun RemoteControlConsentDialog(
 }
 
 @Composable
+private fun HevcOptionCard(
+    enabled: Boolean,
+    preferHevc: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.6f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Alta eficiência (HEVC)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Menos tráfego no Wi-Fi quando disponível",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = preferHevc,
+                onCheckedChange = onToggle,
+                enabled = enabled,
+                modifier = Modifier.testTag("sender_hevc_switch")
+            )
+        }
+    }
+}
+
+@Composable
 private fun LiveStreamTelemetryCard(
     phoneMediaMode: PhoneMediaMode,
     isMuted: Boolean,
     audioPeakLevel: Float,
     packetsSentCount: Long,
     videoFramesSentCount: Long,
+    videoQualityLabel: String,
+    activeVideoCodecLabel: String,
     activeColor: androidx.compose.ui.graphics.Color
 ) {
     Surface(
@@ -726,9 +800,9 @@ private fun LiveStreamTelemetryCard(
             ) {
                 Text(
                     text = when {
-                        phoneMediaMode == PhoneMediaMode.VIDEO -> "Ao vivo"
+                        phoneMediaMode != PhoneMediaMode.AUDIO && isMuted -> "Silenciado • $videoQualityLabel"
+                        phoneMediaMode != PhoneMediaMode.AUDIO -> "$activeVideoCodecLabel • $videoQualityLabel"
                         isMuted -> "Silenciado"
-                        phoneMediaMode == PhoneMediaMode.AUDIO_VIDEO -> "Ecrã e som"
                         else -> "Ao vivo"
                     },
                     style = MaterialTheme.typography.labelSmall,

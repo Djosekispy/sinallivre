@@ -12,6 +12,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
@@ -43,8 +44,8 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Captura o ecrã do telemóvel via MediaProjection e transmite para o PC por TCP (porta 5002),
- * negociando H.264 ou JPEG na ligação e recebendo comandos opcionais de controlo remoto na mesma ligação.
+ * Captura o ecrã do telemóvel via MediaProjection e transmite para o PC ou outro telemóvel por TCP,
+ * negociando HEVC (opcional), H.264 ou JPEG, ajustando bitrate/FPS conforme o Wi-Fi e enviando timestamps para A/V Sync.
  */
 class ScreenCaptureStreamer(
     private val context: Context,
@@ -53,18 +54,20 @@ class ScreenCaptureStreamer(
 ) {
     companion object {
         private const val TAG = "ScreenCaptureStreamer"
-        private const val VIDEO_BITRATE_BPS = 2_200_000
-        private const val VIDEO_FPS = 24
         private const val KEYFRAME_INTERVAL_SEC = 1
         private const val REPEAT_FRAME_AFTER_US = 80_000L
-        private const val JPEG_MIN_INTERVAL_MS = 55L
-        private const val JPEG_QUALITY = 70
     }
 
     private enum class StreamCodec {
+        HEVC,
         H264,
         JPEG
     }
+
+    private data class NegotiatedCapabilities(
+        val codec: StreamCodec,
+        val sendTimestamps: Boolean
+    )
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var streamJob: Job? = null
@@ -72,6 +75,7 @@ class ScreenCaptureStreamer(
 
     private val active = AtomicBoolean(false)
     private val sendLock = Any()
+    private val adaptiveController = AdaptiveVideoController()
 
     private var tcpSocket: Socket? = null
     private var dataOut: DataOutputStream? = null
@@ -87,13 +91,22 @@ class ScreenCaptureStreamer(
     private val _framesSentCount = MutableStateFlow(0L)
     val framesSentCount: StateFlow<Long> = _framesSentCount.asStateFlow()
 
+    private val _qualityTier = MutableStateFlow(VideoQualityTier.STANDARD)
+    val qualityTier: StateFlow<VideoQualityTier> = _qualityTier.asStateFlow()
+
+    private val _activeCodecLabel = MutableStateFlow("H.264")
+    val activeCodecLabel: StateFlow<String> = _activeCodecLabel.asStateFlow()
+
     fun start(
         mediaProjection: MediaProjection,
         targetIp: String,
-        videoPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
+        videoPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT,
+        preferHevc: Boolean = false
     ) {
         stop()
         active.set(true)
+        adaptiveController.reset(VideoQualityTier.STANDARD)
+        _qualityTier.value = adaptiveController.currentTier
         _framesSentCount.value = 0L
 
         streamJob = scope.launch {
@@ -107,7 +120,7 @@ class ScreenCaptureStreamer(
                 tcpSocket = socket
 
                 val bufferedIn = BufferedInputStream(socket.getInputStream())
-                val codec = negotiateCapabilities(bufferedIn)
+                val caps = negotiateCapabilities(bufferedIn, preferHevc)
                 socket.soTimeout = 3000
 
                 val out = DataOutputStream(socket.getOutputStream())
@@ -119,21 +132,52 @@ class ScreenCaptureStreamer(
                     readRemoteCommandsLoop(bufferedIn)
                 }
 
-                Log.i(TAG, "A transmitir ecrã para $targetIp:$videoPort ($codec)")
+                Log.i(TAG, "A transmitir ecrã para $targetIp:$videoPort (codec=${caps.codec}, ts=${caps.sendTimestamps})")
 
-                if (codec == StreamCodec.H264) {
-                    val h264Ok = runH264StreamLoop(mediaProjection)
-                    if (active.get() && currentCoroutineContext().isActive && !h264Ok) {
-                        Log.w(TAG, "Fallback para JPEG após falha no codificador H.264")
-                        runJpegStreamLoop(mediaProjection)
+                when (caps.codec) {
+                    StreamCodec.HEVC -> {
+                        _activeCodecLabel.value = "HEVC"
+                        val hevcOk = runHardwareVideoStreamLoop(
+                            projection = mediaProjection,
+                            codecType = VideoCodecType.HEVC,
+                            sendTimestamps = caps.sendTimestamps
+                        )
+                        if (active.get() && currentCoroutineContext().isActive && !hevcOk) {
+                            Log.w(TAG, "Fallback para H.264 após falha no codificador HEVC")
+                            _activeCodecLabel.value = "H.264"
+                            val h264Ok = runHardwareVideoStreamLoop(
+                                projection = mediaProjection,
+                                codecType = VideoCodecType.H264,
+                                sendTimestamps = caps.sendTimestamps
+                            )
+                            if (active.get() && currentCoroutineContext().isActive && !h264Ok) {
+                                _activeCodecLabel.value = "JPEG"
+                                runJpegStreamLoop(mediaProjection, caps.sendTimestamps)
+                            }
+                        }
                     }
-                } else {
-                    runJpegStreamLoop(mediaProjection)
+                    StreamCodec.H264 -> {
+                        _activeCodecLabel.value = "H.264"
+                        val h264Ok = runHardwareVideoStreamLoop(
+                            projection = mediaProjection,
+                            codecType = VideoCodecType.H264,
+                            sendTimestamps = caps.sendTimestamps
+                        )
+                        if (active.get() && currentCoroutineContext().isActive && !h264Ok) {
+                            Log.w(TAG, "Fallback para JPEG após falha no codificador H.264")
+                            _activeCodecLabel.value = "JPEG"
+                            runJpegStreamLoop(mediaProjection, caps.sendTimestamps)
+                        }
+                    }
+                    StreamCodec.JPEG -> {
+                        _activeCodecLabel.value = "JPEG"
+                        runJpegStreamLoop(mediaProjection, caps.sendTimestamps)
+                    }
                 }
             } catch (e: Exception) {
                 if (active.get()) {
                     Log.e(TAG, "Erro no streaming de ecrã: ${e.message}", e)
-                    onStreamError("Não foi possível partilhar o ecrã. Confirme que o SinalLivre está aberto no computador e no mesmo Wi-Fi.")
+                    onStreamError("Não foi possível partilhar o ecrã. Confirme que o SinalLivre está aberto no outro dispositivo e no mesmo Wi-Fi.")
                 }
             } finally {
                 stopResourcesOnly()
@@ -163,7 +207,7 @@ class ScreenCaptureStreamer(
         }
     }
 
-    private fun negotiateCapabilities(input: BufferedInputStream): StreamCodec {
+    private fun negotiateCapabilities(input: BufferedInputStream, preferHevc: Boolean): NegotiatedCapabilities {
         val sb = StringBuilder()
         return try {
             while (sb.length < 128) {
@@ -172,15 +216,18 @@ class ScreenCaptureStreamer(
                 if (b != '\r'.code) sb.append(b.toChar())
             }
             val line = sb.toString().trim().uppercase()
-            when {
-                line.contains("CAPS:H264") -> StreamCodec.H264
-                line.contains("CAPS:JPEG") -> StreamCodec.JPEG
+            val sendTs = line.contains(",TS") || line.endsWith(":TS") || line.contains("TS")
+            val codec = when {
+                preferHevc && line.contains("HEVC") && VideoCodecCapabilities.hasHevcEncoder() -> StreamCodec.HEVC
+                line.contains("H264") -> StreamCodec.H264
+                line.contains("JPEG") -> StreamCodec.JPEG
                 else -> StreamCodec.JPEG
             }
+            NegotiatedCapabilities(codec = codec, sendTimestamps = sendTs)
         } catch (_: SocketTimeoutException) {
-            StreamCodec.JPEG
+            NegotiatedCapabilities(StreamCodec.JPEG, sendTimestamps = false)
         } catch (_: Exception) {
-            StreamCodec.JPEG
+            NegotiatedCapabilities(StreamCodec.JPEG, sendTimestamps = false)
         }
     }
 
@@ -239,7 +286,6 @@ class ScreenCaptureStreamer(
                 rawW = longSide
                 rawH = shortSide
             } else if (!isRotLandscape && rawW > rawH && shortSide >= 320) {
-                // Em telemóveis (não tablets naturais em paisagem), se a rotação voltou a 0/180 mas métricas ainda estiverem horizontais
                 val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
                 val maxMetrics = DisplayMetrics()
                 @Suppress("DEPRECATION")
@@ -294,26 +340,46 @@ class ScreenCaptureStreamer(
 
     private fun requestSyncFrame(codec: MediaCodec) {
         try {
-            val params = android.os.Bundle().apply {
+            val params = Bundle().apply {
                 putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
             }
             codec.setParameters(params)
         } catch (_: Exception) {}
     }
 
-    private fun createConfiguredH264Encoder(width: Int, height: Int): Pair<MediaCodec, Surface> {
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    private fun applyEncoderBitrate(codec: MediaCodec, bitrateBps: Int) {
         try {
-            val baseFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrateBps)
+            }
+            codec.setParameters(params)
+        } catch (_: Exception) {}
+    }
+
+    private fun createConfiguredEncoder(
+        codecType: VideoCodecType,
+        width: Int,
+        height: Int,
+        tier: VideoQualityTier
+    ): Pair<MediaCodec, Surface> {
+        val mime = if (codecType == VideoCodecType.HEVC) {
+            MediaFormat.MIMETYPE_VIDEO_HEVC
+        } else {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        val bitrate = tier.bitrateFor(isHevc = codecType == VideoCodecType.HEVC)
+        val encoder = MediaCodec.createEncoderByType(mime)
+        try {
+            val baseFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
-                setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, tier.targetFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
             }
-            val lowLatencyFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            val lowLatencyFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
-                setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, tier.targetFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -337,14 +403,21 @@ class ScreenCaptureStreamer(
         }
     }
 
-    private suspend fun runH264StreamLoop(projection: MediaProjection): Boolean {
+    private suspend fun runHardwareVideoStreamLoop(
+        projection: MediaProjection,
+        codecType: VideoCodecType,
+        sendTimestamps: Boolean
+    ): Boolean {
+        val isHevc = codecType == VideoCodecType.HEVC
+        val videoMagic = if (isHevc) AudioConstants.VIDEO_MAGIC_HEVC else AudioConstants.VIDEO_MAGIC_H264
         var (width, height, densityDpi) = computeCaptureDimensions()
-        Log.i(TAG, "Captura H.264 configurada para ${width}x${height}")
+        val initialTier = adaptiveController.currentTier
+        Log.i(TAG, "Captura ${if (isHevc) "HEVC" else "H.264"} configurada para ${width}x${height} (${initialTier.labelPt})")
 
         val initial = try {
-            createConfiguredH264Encoder(width, height)
+            createConfiguredEncoder(codecType, width, height, initialTier)
         } catch (e: Exception) {
-            Log.w(TAG, "Codificador H.264 indisponível: ${e.message}")
+            Log.w(TAG, "Codificador ${codecType.name} indisponível: ${e.message}")
             return false
         }
 
@@ -381,15 +454,15 @@ class ScreenCaptureStreamer(
                     lastDimCheckMs = nowMs
                     val (curW, curH, curDpi) = computeCaptureDimensions()
                     if (curW != width || curH != height) {
-                        Log.i(TAG, "Orientação alterada (H.264): ${width}x${height} -> ${curW}x${curH}")
+                        Log.i(TAG, "Orientação alterada (${codecType.name}): ${width}x${height} -> ${curW}x${curH}")
                         val next = try {
-                            createConfiguredH264Encoder(curW, curH)
+                            createConfiguredEncoder(codecType, curW, curH, adaptiveController.currentTier)
                         } catch (e: Exception) {
-                            Log.w(TAG, "Falha ao reconfigurar H.264 na rotação (${curW}x${curH}): ${e.message}")
+                            Log.w(TAG, "Falha ao reconfigurar ${codecType.name} na rotação (${curW}x${curH}): ${e.message}")
                             return false
                         }
 
-                        // Informa o PC para reiniciar o pipe H.264 mantendo a mesma ligação TCP e VirtualDisplay
+                        // Informa o receptor para reiniciar o descodificador mantendo a mesma ligação TCP e VirtualDisplay
                         sendFrame(AudioConstants.VIDEO_MAGIC_RESET, byteArrayOf(0, 0, 0, 1))
                         ensureOrUpdateVirtualDisplay(projection, curW, curH, curDpi, next.second)
                         requestSyncFrame(next.first)
@@ -422,14 +495,15 @@ class ScreenCaptureStreamer(
                 when {
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFormat = codec.outputFormat
-                        val sps = extractCsdBytes(outFormat.getByteBuffer("csd-0"))
-                        val pps = extractCsdBytes(outFormat.getByteBuffer("csd-1"))
-                        if (sps.isNotEmpty() && pps.isNotEmpty()) {
-                            cachedConfig = sps + pps
-                            sendFrame(AudioConstants.VIDEO_MAGIC_H264, cachedConfig)
-                        } else if (sps.isNotEmpty()) {
-                            cachedConfig = sps
-                            sendFrame(AudioConstants.VIDEO_MAGIC_H264, sps)
+                        val csd0 = extractCsdBytes(outFormat.getByteBuffer("csd-0"))
+                        val csd1 = extractCsdBytes(outFormat.getByteBuffer("csd-1"))
+                        val combined = csd0 + csd1
+                        if (combined.isNotEmpty()) {
+                            cachedConfig = combined
+                            val splitNals = VideoCodecCapabilities.splitAnnexBNals(combined)
+                            for (nal in splitNals) {
+                                sendFrame(videoMagic, nal)
+                            }
                         }
                     }
                     outIndex >= 0 -> {
@@ -442,17 +516,34 @@ class ScreenCaptureStreamer(
 
                             val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             if (isConfig) {
-                                cachedConfig = ensureAnnexBPrefix(data)
-                                sendFrame(AudioConstants.VIDEO_MAGIC_H264, cachedConfig!!)
+                                val normalized = ensureAnnexBPrefix(data)
+                                cachedConfig = normalized
+                                val splitNals = VideoCodecCapabilities.splitAnnexBNals(normalized)
+                                for (nal in splitNals) {
+                                    sendFrame(videoMagic, nal)
+                                }
                             } else {
                                 val isKeyFrame = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                                val nalPayload = if (isKeyFrame && cachedConfig != null && !startsWithSps(data)) {
-                                    cachedConfig!! + ensureAnnexBPrefix(data)
-                                } else {
-                                    ensureAnnexBPrefix(data)
+                                val frameNowMs = System.currentTimeMillis()
+                                if (adaptiveController.shouldSendFrame(frameNowMs, isImportantFrame = isKeyFrame)) {
+                                    val nalPayload = if (isKeyFrame && cachedConfig != null && !startsWithConfigNal(data, isHevc)) {
+                                        cachedConfig!! + ensureAnnexBPrefix(data)
+                                    } else {
+                                        ensureAnnexBPrefix(data)
+                                    }
+                                    val sendStartMs = System.currentTimeMillis()
+                                    val senderClockMs = if (sendTimestamps) (sendStartMs and 0x7FFFFFFFL) else null
+                                    sendVideoPacket(videoMagic, nalPayload, senderClockMs)
+                                    val sendElapsedMs = System.currentTimeMillis() - sendStartMs
+                                    _framesSentCount.value = _framesSentCount.value + 1L
+
+                                    val newTier = adaptiveController.recordFrameSent(sendElapsedMs, sendStartMs)
+                                    if (newTier != null) {
+                                        _qualityTier.value = newTier
+                                        applyEncoderBitrate(codec, newTier.bitrateFor(isHevc))
+                                        Log.i(TAG, "Qualidade Wi-Fi adaptada: ${newTier.labelPt} (${newTier.bitrateFor(isHevc) / 1000} kbps, ${newTier.targetFps} fps)")
+                                    }
                                 }
-                                sendFrame(AudioConstants.VIDEO_MAGIC_H264, nalPayload)
-                                _framesSentCount.value = _framesSentCount.value + 1L
                             }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
@@ -461,7 +552,7 @@ class ScreenCaptureStreamer(
             }
             true
         } catch (e: Exception) {
-            Log.w(TAG, "Erro durante encoding H.264: ${e.message}")
+            Log.w(TAG, "Erro durante encoding ${codecType.name}: ${e.message}")
             _framesSentCount.value > 0L
         } finally {
             try {
@@ -475,13 +566,12 @@ class ScreenCaptureStreamer(
     }
 
     @SuppressLint("WrongConstant")
-    private suspend fun runJpegStreamLoop(projection: MediaProjection) {
+    private suspend fun runJpegStreamLoop(projection: MediaProjection, sendTimestamps: Boolean) {
         val thread = HandlerThread("SinalLivreJpegCapture").apply { start() }
         imageThread = thread
         val handler = Handler(thread.looper)
 
         val baos = ByteArrayOutputStream(64 * 1024)
-        var lastCaptureAtMs = 0L
         var reusableBitmap: Bitmap? = null
         var tightPixelBuffer: ByteArray? = null
         val jpegSwapLock = Any()
@@ -500,8 +590,9 @@ class ScreenCaptureStreamer(
                     synchronized(jpegSwapLock) {
                         if (imageReader !== r) return@setOnImageAvailableListener
                         val now = System.currentTimeMillis()
-                        if (now - lastCaptureAtMs < JPEG_MIN_INTERVAL_MS) return@setOnImageAvailableListener
-                        lastCaptureAtMs = now
+                        if (!adaptiveController.shouldSendFrame(now, isImportantFrame = false)) {
+                            return@setOnImageAvailableListener
+                        }
 
                         val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
                         val buffer = plane.buffer
@@ -535,11 +626,19 @@ class ScreenCaptureStreamer(
                         }
 
                         baos.reset()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+                        val quality = adaptiveController.currentTier.jpegQuality
+                        bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
                         val jpegBytes = baos.toByteArray()
                         if (jpegBytes.isNotEmpty()) {
-                            sendFrame(AudioConstants.VIDEO_MAGIC_JPEG, jpegBytes)
+                            val sendStartMs = System.currentTimeMillis()
+                            val senderClockMs = if (sendTimestamps) (sendStartMs and 0x7FFFFFFFL) else null
+                            sendVideoPacket(AudioConstants.VIDEO_MAGIC_JPEG, jpegBytes, senderClockMs)
+                            val sendElapsedMs = System.currentTimeMillis() - sendStartMs
                             _framesSentCount.value = _framesSentCount.value + 1L
+
+                            adaptiveController.recordFrameSent(sendElapsedMs, sendStartMs)?.let { newTier ->
+                                _qualityTier.value = newTier
+                            }
                         }
                     }
                 } catch (ioEx: java.io.IOException) {
@@ -613,16 +712,27 @@ class ScreenCaptureStreamer(
         return byteArrayOf(0, 0, 0, 1) + data
     }
 
-    private fun startsWithSps(data: ByteArray): Boolean {
-        if (data.size < 5) return false
-        val nalHeader = if (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 0.toByte() && data[3] == 1.toByte()) {
-            data[4].toInt() and 0x1F
-        } else if (data[0] == 0.toByte() && data[1] == 0.toByte() && data[2] == 1.toByte()) {
-            data[3].toInt() and 0x1F
+    private fun startsWithConfigNal(data: ByteArray, isHevc: Boolean): Boolean {
+        return if (isHevc) {
+            VideoCodecCapabilities.isHevcConfigNal(VideoCodecCapabilities.extractHevcNalType(data))
         } else {
-            -1
+            VideoCodecCapabilities.extractH264NalType(data) == 7
         }
-        return nalHeader == 7
+    }
+
+    private fun sendVideoPacket(magic: Int, payload: ByteArray, senderTimestampMs: Long?) {
+        synchronized(sendLock) {
+            val out = dataOut ?: return
+            if (senderTimestampMs != null) {
+                out.writeInt(AudioConstants.VIDEO_MAGIC_TIMESTAMP)
+                out.writeInt(8)
+                out.writeLong(senderTimestampMs)
+            }
+            out.writeInt(magic)
+            out.writeInt(payload.size)
+            out.write(payload)
+            out.flush()
+        }
     }
 
     private fun sendFrame(magic: Int, payload: ByteArray) {

@@ -19,6 +19,7 @@ import com.example.service.AudioSenderService
 import com.example.service.AudioSourceType
 import com.example.utils.NetworkUtils
 import com.example.utils.ParsedQrTarget
+import com.example.video.VideoCodecCapabilities
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,12 +124,22 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
 
     private var senderVideoPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
 
-    // Fonte de Áudio, Modo de Mídia e Controlo Remoto do Emissor
+    // Fonte de Áudio, Modo de Mídia, Controlo Remoto e Codec HEVC opcional
     val audioSourceType: StateFlow<AudioSourceType> = AudioSenderService.audioSourceType
     val phoneMediaMode: StateFlow<PhoneMediaMode> = AudioSenderService.phoneMediaMode
     val videoFramesSentCount: StateFlow<Long> = AudioSenderService.videoFramesSentCount
+    val videoQualityLabel: StateFlow<String> = AudioSenderService.videoQualityLabel
+    val activeVideoCodecLabel: StateFlow<String> = AudioSenderService.activeVideoCodecLabel
     val remoteControlActive: StateFlow<Boolean> = AudioSenderService.remoteControlActive
     val isAccessibilityEnabled: StateFlow<Boolean> = SinalLivreAccessibilityService.isServiceEnabled
+
+    val hasHevcEncoder: Boolean = VideoCodecCapabilities.hasHevcEncoder()
+    val hasHevcDecoder: Boolean = VideoCodecCapabilities.hasHevcDecoder()
+
+    private val _preferHevc = MutableStateFlow(
+        prefs.getBoolean("pref_prefer_hevc", false)
+    )
+    val preferHevc: StateFlow<Boolean> = _preferHevc.asStateFlow()
 
     private val _remoteControlEnabled = MutableStateFlow(
         prefs.getBoolean("pref_remote_control_enabled", false)
@@ -192,6 +203,11 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     fun setRemoteControlEnabled(enabled: Boolean) {
         _remoteControlEnabled.value = enabled
         prefs.edit().putBoolean("pref_remote_control_enabled", enabled).apply()
+    }
+
+    fun setPreferHevc(enabled: Boolean) {
+        _preferHevc.value = enabled
+        prefs.edit().putBoolean("pref_prefer_hevc", enabled).apply()
     }
 
     fun refreshAccessibilityStatus() {
@@ -264,9 +280,9 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.RECEIVER)
             }
             ChannelSource.PC_MIC -> {
-                senderVideoPort = channel.phoneScreenPort
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
+                senderVideoPort = channel.phoneScreenPort
                 setAudioSourceType(AudioSourceType.MICROPHONE)
                 setPhoneMediaMode(
                     when (channel.mediaMode) {
@@ -286,9 +302,9 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.SENDER)
             }
             ChannelSource.PHONE -> {
-                senderVideoPort = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
+                senderVideoPort = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
                 recordRecentConnection(channel.ip, channel.name, RecentConnectionType.PHONE_TARGET, channel.port)
                 selectMode(AppMode.SENDER)
             }
@@ -306,9 +322,9 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.RECEIVER)
             }
             RecentConnectionType.PC_MIC -> {
-                senderVideoPort = item.videoPort
                 setTargetPort(item.port.toString())
                 setTargetIp(item.ip)
+                senderVideoPort = item.videoPort
                 setAudioSourceType(AudioSourceType.MICROPHONE)
                 setPhoneMediaMode(
                     when (item.mediaMode) {
@@ -322,6 +338,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
             RecentConnectionType.PHONE_TARGET -> {
                 setTargetPort(item.port.toString())
                 setTargetIp(item.ip)
+                senderVideoPort = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
                 selectMode(AppMode.SENDER)
             }
         }
@@ -331,6 +348,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     fun applyScannedQrTarget(target: ParsedQrTarget) {
         setTargetPort(target.port.toString())
         setTargetIp(target.ip)
+        senderVideoPort = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
         recordRecentConnection(
             ip = target.ip,
             label = target.channelName ?: "Receptor QR",
@@ -372,6 +390,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
 
     fun setTargetIp(ip: String) {
         _targetIp.value = ip
+        senderVideoPort = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
         prefs.edit().putString("pref_target_ip", ip).apply()
     }
 
@@ -445,6 +464,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
             putExtra(AudioConstants.EXTRA_TARGET_IP, ip)
             putExtra(AudioConstants.EXTRA_TARGET_PORT, port)
             putExtra(AudioConstants.EXTRA_VIDEO_PORT, senderVideoPort)
+            putExtra(AudioConstants.EXTRA_PREFER_HEVC, _preferHevc.value)
         }
         context.startForegroundService(intent)
     }
@@ -484,10 +504,13 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
         val intent = Intent(context, AudioReceiverService::class.java).apply {
             action = AudioConstants.ACTION_START_RECEIVER
             putExtra(AudioConstants.EXTRA_LISTEN_PORT, port)
+            putExtra(AudioConstants.EXTRA_PREFER_HEVC, _preferHevc.value)
             if (isPcSource) {
                 putExtra(AudioConstants.EXTRA_PC_IP, cleanPcIp)
                 putExtra(AudioConstants.EXTRA_PC_MEDIA_MODE, resolvedMediaMode.name)
                 putExtra(AudioConstants.EXTRA_VIDEO_PORT, resolvedVideoPort)
+            } else {
+                putExtra(AudioConstants.EXTRA_VIDEO_PORT, AudioConstants.DEFAULT_PHONE_SCREEN_PORT)
             }
         }
         context.startForegroundService(intent)

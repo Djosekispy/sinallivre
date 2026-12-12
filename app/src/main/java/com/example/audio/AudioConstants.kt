@@ -25,8 +25,10 @@ object AudioConstants {
     const val DISCOVERY_BEACON_PORT = 5001
 
     const val VIDEO_MAGIC_H264 = 0x41424834 // "ABH4"
+    const val VIDEO_MAGIC_HEVC = 0x41424835 // "ABH5"
     const val VIDEO_MAGIC_JPEG = 0x41424A50 // "ABJP"
     const val VIDEO_MAGIC_RESET = 0x41425253 // "ABRS"
+    const val VIDEO_MAGIC_TIMESTAMP = 0x41425453 // "ABTS"
 
     // Jitter Buffer (60ms a 100ms de buffer inicial = 3 a 5 pacotes)
     const val INITIAL_BUFFER_PACKETS = 4
@@ -51,6 +53,7 @@ object AudioConstants {
     const val EXTRA_PHONE_MEDIA_MODE = "extra_phone_media_mode"
     const val EXTRA_REMOTE_CONTROL_ENABLED = "extra_remote_control_enabled"
     const val EXTRA_VIDEO_PORT = "extra_video_port"
+    const val EXTRA_PREFER_HEVC = "extra_prefer_hevc"
     const val EXTRA_TILE_AUTO_START = "extra_tile_auto_start"
 }
 

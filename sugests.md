@@ -47,14 +47,14 @@ Funcionalidade pensada para **laboratórios, aulas e provas práticas**, permiti
 
 - [x] **Partilha de vídeo (ecrã) do PC para o telemóvel com modo reprodutor imersivo**
   - Suporte a *Só Áudio*, *Áudio + Vídeo* e *Só Vídeo* no Linux (Wayland Portal + PipeWire/GStreamer e X11) e Windows, com reprodutor Android em ecrã inteiro e controlos auto-ocultáveis.
-- [ ] **Sincronização Áudio/Vídeo (A/V Sync com timestamps)**
-  - Usar relógio comum / *timestamps* nos pacotes de áudio e vídeo para compensar deriva de *clock* e manter lábios/efeitos sonoros sincronizados com a imagem em sessões longas.
-- [ ] **Bitrate e FPS adaptativos consoante a qualidade do Wi-Fi**
-  - Reduzir automaticamente a taxa de bits ou resolução quando houver perda de pacotes/congestão no router, evitando congelamentos ou aumento progressivo de latência.
-- [ ] **Partilha de vídeo entre telemóveis (Telemóvel → Telemóvel)**
-  - Estender o envio de ecrã e som também quando o emissor e o receptor são ambos dispositivos Android.
-- [ ] **Suporte a descodificação/codificação HEVC (H.265) opcional**
-  - Reduzir largura de banda em resoluções 1080p/1440p mantendo nitidez quando ambos os dispositivos tiverem suporte por hardware.
+- [x] **Sincronização Áudio/Vídeo (A/V Sync com timestamps)**
+  - Controlador `AvSyncController` com estimativa EMA de deriva de relógio, pacotes `ABTS` no protocolo de vídeo alinhados com os *timestamps* do áudio UDP e cadência/descarte inteligente de quadros não-chave.
+- [x] **Bitrate e FPS adaptativos consoante a qualidade do Wi-Fi**
+  - `AdaptiveVideoController` ajusta dinamicamente *bitrate* do `MediaCodec`, FPS alvo (`12–30 FPS`) e qualidade JPEG em 4 patamares consoante a latência de envio TCP no Android e no Windows.
+- [x] **Partilha de vídeo entre telemóveis (Telemóvel → Telemóvel)**
+  - Receptor Android em rede local escuta vídeo na porta TCP `5003` em simultâneo com o áudio, com suporte a rotação (`ABRS`), reprodutor imersivo e emissão em *Áudio + Ecrã* ou *Só Ecrã* entre dois telemóveis.
+- [x] **Suporte a descodificação/codificação HEVC (H.265) opcional**
+  - Negociação automática `CAPS:H264,HEVC,TS`, pacotes `ABH5` com extracção de `VPS/SPS/PPS`, opção *Alta eficiência (HEVC)* quando suportado por hardware e *fallback* automático para H.264/JPEG (Android, Linux e Windows).
 
 ---
 
