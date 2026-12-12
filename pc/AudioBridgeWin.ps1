@@ -1914,9 +1914,6 @@ namespace AudioBridgeWin
         private readonly string _scriptDir;
         private readonly Label _statusLbl;
         private readonly BufferedCanvasPanel _canvas;
-        private readonly Panel _txtPanel;
-        private readonly TextBox _textBox;
-        private readonly Button _btnKbd;
         private readonly object _connLock = new object();
         private TcpClient _client;
         private NetworkStream _stream;
@@ -1927,26 +1924,26 @@ namespace AudioBridgeWin
         private long _pressTicks;
         private bool _dragging = false;
         private int _orientState = 0; // 0 = indefinido, 1 = retrato, 2 = paisagem
+        private int _aspectTenths = 0;
 
         public PhoneScreenViewerForm(string scriptDir)
         {
             _scriptDir = scriptDir ?? "";
             Text = "SinalLivre — Telemovel";
-            Width = 396;
-            Height = 780;
-            MinimumSize = new Size(280, 280);
+            Width = 380;
+            Height = 760;
+            MinimumSize = new Size(240, 240);
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(11, 17, 32);
-            Padding = new Padding(10);
+            BackColor = Color.FromArgb(5, 7, 11);
+            KeyPreview = true;
 
-            var shell = new Panel
+            var topBar = new Panel
             {
-                Dock = DockStyle.Fill,
-                BackColor = Color.FromArgb(17, 24, 39),
-                Padding = new Padding(8, 6, 8, 8)
+                Dock = DockStyle.Top,
+                Height = 22,
+                BackColor = Color.FromArgb(5, 7, 11),
+                Padding = new Padding(8, 2, 8, 2)
             };
-
-            var topBar = new Panel { Dock = DockStyle.Top, Height = 28 };
             _statusLbl = new Label
             {
                 Dock = DockStyle.Left,
@@ -1954,108 +1951,49 @@ namespace AudioBridgeWin
                 TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold)
             };
-
-            var notchPanel = new Panel { Dock = DockStyle.Fill };
-            notchPanel.Paint += delegate(object s, PaintEventArgs pe)
-            {
-                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                int nw = 54, nh = 6;
-                int nx = Math.Max(0, (notchPanel.Width - nw) / 2);
-                int ny = Math.Max(0, (notchPanel.Height - nh) / 2);
-                using (var br = new SolidBrush(Color.FromArgb(30, 41, 59)))
-                using (var gp = CreateRoundedPath(new RectangleF(nx, ny, nw, nh), 3f))
-                {
-                    pe.Graphics.FillPath(br, gp);
-                }
-            };
-
-            _btnKbd = new Button
-            {
-                Dock = DockStyle.Right,
-                Width = 34,
-                Text = "Txt",
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(30, 41, 59),
-                ForeColor = Color.FromArgb(226, 232, 240),
-                Font = new Font("Segoe UI", 7.5f, FontStyle.Bold),
-                Cursor = Cursors.Hand
-            };
-            _btnKbd.FlatAppearance.BorderSize = 1;
-            _btnKbd.FlatAppearance.BorderColor = Color.FromArgb(51, 65, 85);
-
-            topBar.Controls.Add(notchPanel);
             topBar.Controls.Add(_statusLbl);
-            topBar.Controls.Add(_btnKbd);
-
-            var bottomPanel = new Panel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(0, 6, 0, 0) };
-
-            _txtPanel = new Panel { Dock = DockStyle.Top, Height = 30, Visible = false, Padding = new Padding(0, 0, 0, 4) };
-            _textBox = new TextBox
-            {
-                Dock = DockStyle.Fill,
-                BackColor = Color.FromArgb(15, 23, 42),
-                ForeColor = Color.White,
-                BorderStyle = BorderStyle.FixedSingle
-            };
-            var btnSend = CreateNavButton("Enviar");
-            btnSend.Dock = DockStyle.Right;
-            btnSend.Width = 70;
-            btnSend.Click += delegate { SendTextInput(); };
-            _textBox.KeyDown += delegate(object s, KeyEventArgs e)
-            {
-                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SendTextInput(); }
-            };
-            _txtPanel.Controls.Add(_textBox);
-            _txtPanel.Controls.Add(btnSend);
-
-            _btnKbd.Click += delegate
-            {
-                _txtPanel.Visible = !_txtPanel.Visible;
-                _btnKbd.BackColor = _txtPanel.Visible ? Color.FromArgb(37, 99, 235) : Color.FromArgb(30, 41, 59);
-                if (_txtPanel.Visible) _textBox.Focus();
-            };
-
-            var navTable = new TableLayoutPanel
-            {
-                Dock = DockStyle.Bottom,
-                Height = 34,
-                ColumnCount = 4,
-                RowCount = 1,
-                Margin = new Padding(0),
-                Padding = new Padding(0)
-            };
-            for (int c = 0; c < 4; c++) navTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
-            navTable.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-
-            var btnBack = CreateNavButton("<");
-            var btnHome = CreateNavButton("O");
-            var btnRecents = CreateNavButton("[]");
-            var btnBs = CreateNavButton("<-");
-            btnBack.Click += delegate { SendJson("{\"cmd\":\"nav\",\"action\":\"back\"}"); };
-            btnHome.Click += delegate { SendJson("{\"cmd\":\"nav\",\"action\":\"home\"}"); };
-            btnRecents.Click += delegate { SendJson("{\"cmd\":\"nav\",\"action\":\"recents\"}"); };
-            btnBs.Click += delegate { SendJson("{\"cmd\":\"backspace\"}"); };
-            navTable.Controls.Add(btnBack, 0, 0);
-            navTable.Controls.Add(btnHome, 1, 0);
-            navTable.Controls.Add(btnRecents, 2, 0);
-            navTable.Controls.Add(btnBs, 3, 0);
-
-            bottomPanel.Controls.Add(_txtPanel);
-            bottomPanel.Controls.Add(navTable);
 
             _canvas = new BufferedCanvasPanel
             {
                 Dock = DockStyle.Fill,
-                BackColor = Color.FromArgb(17, 24, 39)
+                BackColor = Color.FromArgb(5, 7, 11)
             };
             _canvas.Paint += OnCanvasPaint;
             _canvas.MouseDown += OnCanvasMouseDown;
             _canvas.MouseUp += OnCanvasMouseUp;
 
-            shell.Controls.Add(_canvas);
-            shell.Controls.Add(topBar);
-            shell.Controls.Add(bottomPanel);
-            Controls.Add(shell);
+            Controls.Add(_canvas);
+            Controls.Add(topBar);
+
+            KeyPress += delegate(object s, KeyPressEventArgs e)
+            {
+                if (!_active) return;
+                if (e.KeyChar == '\b')
+                {
+                    SendJson("{\"cmd\":\"backspace\"}");
+                    e.Handled = true;
+                }
+                else if (!char.IsControl(e.KeyChar))
+                {
+                    string ch = e.KeyChar.ToString().Replace("\\", "\\\\").Replace("\"", "\\\"");
+                    SendJson("{\"cmd\":\"text\",\"value\":\"" + ch + "\"}");
+                    e.Handled = true;
+                }
+            };
+            KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (!_active) return;
+                if (e.KeyCode == Keys.Escape)
+                {
+                    SendJson("{\"cmd\":\"nav\",\"action\":\"back\"}");
+                    e.Handled = true;
+                }
+                else if (e.KeyCode == Keys.Home)
+                {
+                    SendJson("{\"cmd\":\"nav\",\"action\":\"home\"}");
+                    e.Handled = true;
+                }
+            };
 
             SetConnectionBadge(false);
 
@@ -2068,24 +2006,6 @@ namespace AudioBridgeWin
                     Hide();
                 }
             };
-        }
-
-        private static Button CreateNavButton(string text)
-        {
-            var b = new Button
-            {
-                Dock = DockStyle.Fill,
-                Text = text,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(30, 41, 59),
-                ForeColor = Color.FromArgb(226, 232, 240),
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Margin = new Padding(3, 0, 3, 0),
-                Cursor = Cursors.Hand
-            };
-            b.FlatAppearance.BorderSize = 1;
-            b.FlatAppearance.BorderColor = Color.FromArgb(51, 65, 85);
-            return b;
         }
 
         private void SetConnectionBadge(bool connected)
@@ -2106,6 +2026,7 @@ namespace AudioBridgeWin
         {
             if (_currentBmp != null) { _currentBmp.Dispose(); _currentBmp = null; }
             _orientState = 0;
+            _aspectTenths = 0;
             SetConnectionBadge(false);
             _canvas.Invalidate();
         }
@@ -2114,20 +2035,22 @@ namespace AudioBridgeWin
         {
             if (iw <= 0 || ih <= 0) return;
             int nextOrient = (iw > ih) ? 2 : 1;
-            if (_orientState == nextOrient) return;
+            int nextAspect = (int)Math.Round(((double)iw / ih) * 100.0);
+            if (_orientState == nextOrient && _aspectTenths == nextAspect) return;
             _orientState = nextOrient;
+            _aspectTenths = nextAspect;
 
             Rectangle wa = Screen.FromControl(this).WorkingArea;
-            int chromeW = Math.Max(32, Width - _canvas.ClientSize.Width);
-            int chromeH = Math.Max(92, Height - _canvas.ClientSize.Height);
+            int chromeW = Math.Max(16, Width - _canvas.ClientSize.Width);
+            int chromeH = Math.Max(48, Height - _canvas.ClientSize.Height);
             double ratio = (double)iw / ih;
             int targetScreenW, targetScreenH;
 
             if (nextOrient == 2)
             {
-                targetScreenW = Math.Min((int)(wa.Width * 0.78) - chromeW, 920);
+                targetScreenW = Math.Min((int)(wa.Width * 0.80) - chromeW, 960);
                 targetScreenH = (int)Math.Round(targetScreenW / ratio);
-                int maxH = (int)(wa.Height * 0.80) - chromeH;
+                int maxH = (int)(wa.Height * 0.84) - chromeH;
                 if (targetScreenH > maxH && maxH > 180)
                 {
                     targetScreenH = maxH;
@@ -2136,7 +2059,7 @@ namespace AudioBridgeWin
             }
             else
             {
-                targetScreenH = Math.Min((int)(wa.Height * 0.84) - chromeH, 740);
+                targetScreenH = Math.Min((int)(wa.Height * 0.86) - chromeH, 760);
                 targetScreenW = (int)Math.Round(targetScreenH * ratio);
                 int maxW = (int)(wa.Width * 0.72) - chromeW;
                 if (targetScreenW > maxW && maxW > 180)
@@ -2146,7 +2069,7 @@ namespace AudioBridgeWin
                 }
             }
 
-            Size = new Size(Math.Max(300, targetScreenW + chromeW), Math.Max(280, targetScreenH + chromeH));
+            Size = new Size(Math.Max(240, targetScreenW + chromeW), Math.Max(240, targetScreenH + chromeH));
         }
 
         public void CloseStream()
@@ -2250,15 +2173,6 @@ namespace AudioBridgeWin
             }
         }
 
-        private void SendTextInput()
-        {
-            string raw = _textBox.Text;
-            if (string.IsNullOrEmpty(raw)) return;
-            string esc = raw.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", " ").Replace("\r", "");
-            SendJson("{\"cmd\":\"text\",\"value\":\"" + esc + "\"}");
-            _textBox.Clear();
-        }
-
         private static GraphicsPath CreateRoundedPath(RectangleF rect, float radius)
         {
             float d = Math.Max(1f, Math.Min(radius * 2f, Math.Min(rect.Width, rect.Height)));
@@ -2277,12 +2191,9 @@ namespace AudioBridgeWin
             float cw = Math.Max(1f, _canvas.ClientSize.Width);
             float ch = Math.Max(1f, _canvas.ClientSize.Height);
 
-            using (var glassBg = new SolidBrush(Color.FromArgb(5, 7, 11)))
-            using (var glassBorder = new Pen(Color.FromArgb(37, 49, 69), 1.2f))
-            using (var glassPath = CreateRoundedPath(new RectangleF(1f, 1f, cw - 2f, ch - 2f), 14f))
+            using (var bg = new SolidBrush(Color.FromArgb(5, 7, 11)))
             {
-                e.Graphics.FillPath(glassBg, glassPath);
-                e.Graphics.DrawPath(glassBorder, glassPath);
+                e.Graphics.FillRectangle(bg, 0, 0, cw, ch);
             }
 
             if (_currentBmp == null)
@@ -2301,25 +2212,17 @@ namespace AudioBridgeWin
                 return;
             }
 
-            float pad = 3f;
-            float availW = Math.Max(1f, cw - pad * 2f);
-            float availH = Math.Max(1f, ch - pad * 2f);
             float iw = Math.Max(1f, _currentBmp.Width);
             float ih = Math.Max(1f, _currentBmp.Height);
-            float scale = Math.Min(availW / iw, availH / ih);
+            float scale = Math.Min(cw / iw, ch / ih);
             float dw = iw * scale;
             float dh = ih * scale;
             float dx = (cw - dw) / 2f;
             float dy = (ch - dh) / 2f;
             _drawRect = new RectangleF(dx, dy, dw, dh);
 
-            using (var clipPath = CreateRoundedPath(_drawRect, 12f))
-            {
-                e.Graphics.SetClip(clipPath);
-                e.Graphics.InterpolationMode = InterpolationMode.Bilinear;
-                e.Graphics.DrawImage(_currentBmp, dx, dy, dw, dh);
-                e.Graphics.ResetClip();
-            }
+            e.Graphics.InterpolationMode = InterpolationMode.Bilinear;
+            e.Graphics.DrawImage(_currentBmp, dx, dy, dw, dh);
         }
 
         private PointF ToNormalized(Point p)
@@ -2333,6 +2236,16 @@ namespace AudioBridgeWin
 
         private void OnCanvasMouseDown(object sender, MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Right)
+            {
+                SendJson("{\"cmd\":\"nav\",\"action\":\"back\"}");
+                return;
+            }
+            if (e.Button == MouseButtons.Middle)
+            {
+                SendJson("{\"cmd\":\"nav\",\"action\":\"home\"}");
+                return;
+            }
             if (e.Button != MouseButtons.Left) return;
             _pressPt = e.Location;
             _pressTicks = Environment.TickCount;

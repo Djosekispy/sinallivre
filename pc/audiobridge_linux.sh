@@ -2137,52 +2137,13 @@ class PhoneScreenViewerWindow:
         self._draw_rect = (0, 0, 1, 1)
         self._press_xy = None
         self._press_time = 0.0
-        self._is_landscape = None
+        self._last_aspect_key = None
         self._connected = False
 
         css = b"""
         window.phone-shell {
-            background-color: #0B1120;
+            background-color: #05070B;
             color: #E2E8F0;
-        }
-        .phone-body {
-            background-color: #111827;
-            border: 2px solid #334155;
-            border-radius: 26px;
-            padding: 8px 10px 10px 10px;
-        }
-        .phone-notch {
-            background-color: #1E293B;
-            border: 1px solid #334155;
-            border-radius: 999px;
-            min-width: 56px;
-            min-height: 7px;
-        }
-        button.phone-btn {
-            background-image: none;
-            background-color: #1E293B;
-            color: #E2E8F0;
-            border: 1px solid #334155;
-            border-radius: 12px;
-            padding: 4px 10px;
-            min-height: 28px;
-            box-shadow: none;
-        }
-        button.phone-btn:hover {
-            background-color: #334155;
-            color: #FFFFFF;
-        }
-        button.phone-btn:checked {
-            background-color: #2563EB;
-            border-color: #3B82F6;
-            color: #FFFFFF;
-        }
-        entry.phone-input {
-            background-color: #0F172A;
-            color: #F8FAFC;
-            border: 1px solid #334155;
-            border-radius: 10px;
-            padding: 4px 8px;
         }
         """
         provider = Gtk.CssProvider()
@@ -2198,38 +2159,26 @@ class PhoneScreenViewerWindow:
 
         self.win = Gtk.Window(title="SinalLivre — Telemóvel")
         self.win.get_style_context().add_class("phone-shell")
-        self.win.set_default_size(390, 780)
+        self.win.set_default_size(380, 760)
         self.win.connect("delete-event", self._on_delete)
+        self.win.connect("key-press-event", self._on_key_press)
 
-        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        outer.set_border_width(8)
-        self.win.add(outer)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.win.add(body)
 
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        body.get_style_context().add_class("phone-body")
-        outer.pack_start(body, True, True, 0)
-
-        # Topo minimalista: pequeno sinalizador Ligado/Desligado + cápsula de altifalante + botão teclado
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        # Apenas um pequeno sinalizador discreto Ligado / Desligado no topo
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        top.set_margin_start(8)
+        top.set_margin_end(8)
+        top.set_margin_top(3)
+        top.set_margin_bottom(3)
         self.status_lbl = Gtk.Label(xalign=0)
         self.status_lbl.set_tooltip_text("Estado da ligação do telemóvel")
-        top.pack_start(self.status_lbl, False, False, 2)
-
-        notch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        notch_box.set_halign(Gtk.Align.CENTER)
-        notch = Gtk.Box()
-        notch.get_style_context().add_class("phone-notch")
-        notch.set_valign(Gtk.Align.CENTER)
-        notch_box.pack_start(notch, False, False, 0)
-        top.pack_start(notch_box, True, True, 0)
-
-        self.btn_kbd = Gtk.ToggleButton(label="⌨")
-        self.btn_kbd.get_style_context().add_class("phone-btn")
-        self.btn_kbd.set_tooltip_text("Escrever texto no telemóvel")
-        top.pack_end(self.btn_kbd, False, False, 0)
+        top.pack_start(self.status_lbl, False, False, 0)
+        self._top_bar = top
         body.pack_start(top, False, False, 0)
 
-        # Ecrã do telemóvel
+        # Ecrã do telemóvel renderizado por completo sem botões de controlo
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_hexpand(True)
         self.canvas.set_vexpand(True)
@@ -2242,53 +2191,6 @@ class PhoneScreenViewerWindow:
         self.canvas.connect("button-press-event", self._on_btn_press)
         self.canvas.connect("button-release-event", self._on_btn_release)
         body.pack_start(self.canvas, True, True, 0)
-
-        # Campo de texto oculto por defeito para manter aparência limpa de telemóvel
-        self.text_revealer = Gtk.Revealer()
-        self.text_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
-        txt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.text_entry = Gtk.Entry()
-        self.text_entry.get_style_context().add_class("phone-input")
-        self.text_entry.set_placeholder_text("Escrever texto…")
-        self.text_entry.connect("activate", self._on_send_text)
-        btn_send = Gtk.Button(label="Enviar")
-        btn_send.get_style_context().add_class("phone-btn")
-        btn_send.connect("clicked", self._on_send_text)
-        txt_row.pack_start(self.text_entry, True, True, 0)
-        txt_row.pack_start(btn_send, False, False, 0)
-        self.text_revealer.add(txt_row)
-        body.pack_start(self.text_revealer, False, False, 0)
-
-        self.btn_kbd.connect(
-            "toggled",
-            lambda b: (
-                self.text_revealer.set_reveal_child(b.get_active()),
-                self.text_entry.grab_focus() if b.get_active() else None,
-            ),
-        )
-
-        # Barra de navegação inferior estilo Android
-        nav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        nav_row.set_homogeneous(True)
-        btn_back = Gtk.Button(label="◀")
-        btn_home = Gtk.Button(label="●")
-        btn_recents = Gtk.Button(label="▢")
-        btn_bs = Gtk.Button(label="⌫")
-        btn_back.set_tooltip_text("Voltar")
-        btn_home.set_tooltip_text("Início")
-        btn_recents.set_tooltip_text("Aplicações recentes")
-        btn_bs.set_tooltip_text("Apagar carácter")
-        for b in (btn_back, btn_home, btn_recents, btn_bs):
-            b.get_style_context().add_class("phone-btn")
-        btn_back.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "back"}))
-        btn_home.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "home"}))
-        btn_recents.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "recents"}))
-        btn_bs.connect("clicked", lambda _w: self._send_cmd({"cmd": "backspace"}))
-        nav_row.pack_start(btn_back, True, True, 0)
-        nav_row.pack_start(btn_home, True, True, 0)
-        nav_row.pack_start(btn_recents, True, True, 0)
-        nav_row.pack_start(btn_bs, True, True, 0)
-        body.pack_start(nav_row, False, False, 0)
 
         self._set_connection_badge(False)
 
@@ -2320,7 +2222,7 @@ class PhoneScreenViewerWindow:
                     pass
                 self._conn = None
         self._pixbuf = None
-        self._is_landscape = None
+        self._last_aspect_key = None
         if notify_ui:
             try:
                 self.GLib.idle_add(self._set_connection_badge, False)
@@ -2332,9 +2234,10 @@ class PhoneScreenViewerWindow:
         if iw <= 0 or ih <= 0:
             return
         is_land = iw > ih
-        if self._is_landscape == is_land:
+        aspect_key = (is_land, round(iw / float(ih), 2))
+        if self._last_aspect_key == aspect_key:
             return
-        self._is_landscape = is_land
+        self._last_aspect_key = aspect_key
 
         work_w, work_h = 1280, 800
         try:
@@ -2349,25 +2252,25 @@ class PhoneScreenViewerWindow:
         except Exception:
             pass
 
-        pad_w = 36
-        chrome_h = 104
+        top_alloc = self._top_bar.get_allocation()
+        chrome_h = top_alloc.height if top_alloc.height > 10 else 24
         ratio = iw / float(ih)
         if is_land:
-            target_screen_w = min(int(work_w * 0.78) - pad_w, 920)
+            target_screen_w = min(int(work_w * 0.80), 960)
             target_screen_h = int(round(target_screen_w / ratio))
-            max_screen_h = int(work_h * 0.80) - chrome_h
+            max_screen_h = int(work_h * 0.84) - chrome_h
             if target_screen_h > max_screen_h > 180:
                 target_screen_h = max_screen_h
                 target_screen_w = int(round(target_screen_h * ratio))
         else:
-            target_screen_h = min(int(work_h * 0.84) - chrome_h, 740)
+            target_screen_h = min(int(work_h * 0.86) - chrome_h, 760)
             target_screen_w = int(round(target_screen_h * ratio))
-            max_screen_w = int(work_w * 0.72) - pad_w
+            max_screen_w = int(work_w * 0.72)
             if target_screen_w > max_screen_w > 180:
                 target_screen_w = max_screen_w
                 target_screen_h = int(round(target_screen_w / ratio))
 
-        self.win.resize(max(300, target_screen_w + pad_w), max(280, target_screen_h + chrome_h))
+        self.win.resize(max(240, target_screen_w), max(240, target_screen_h + chrome_h))
 
     def attach_connection(self, conn, addr):
         self.close_stream(notify_ui=False)
@@ -2404,7 +2307,7 @@ class PhoneScreenViewerWindow:
             def on_err(_msg):
                 def _off():
                     self._pixbuf = None
-                    self._is_landscape = None
+                    self._last_aspect_key = None
                     self._set_connection_badge(False)
                     self.canvas.queue_draw()
                     return False
@@ -2413,7 +2316,7 @@ class PhoneScreenViewerWindow:
             decode_video_stream_to_jpegs(conn, self._stop_event, on_jpg, on_status=on_err)
             def _ended():
                 self._pixbuf = None
-                self._is_landscape = None
+                self._last_aspect_key = None
                 self._set_connection_badge(False)
                 self.canvas.queue_draw()
                 return False
@@ -2432,12 +2335,23 @@ class PhoneScreenViewerWindow:
             except OSError:
                 pass
 
-    def _on_send_text(self, _w=None):
-        txt = self.text_entry.get_text()
-        if not txt:
-            return
-        self._send_cmd({"cmd": "text", "value": txt})
-        self.text_entry.set_text("")
+    def _on_key_press(self, _w, ev):
+        if not self._connected:
+            return False
+        if ev.keyval == self.Gdk.KEY_BackSpace:
+            self._send_cmd({"cmd": "backspace"})
+            return True
+        if ev.keyval == self.Gdk.KEY_Escape:
+            self._send_cmd({"cmd": "nav", "action": "back"})
+            return True
+        if ev.keyval == self.Gdk.KEY_Home:
+            self._send_cmd({"cmd": "nav", "action": "home"})
+            return True
+        ch = ev.string
+        if ch and ch.isprintable():
+            self._send_cmd({"cmd": "text", "value": ch})
+            return True
+        return False
 
     def _rounded_rect_path(self, cr, x, y, w, h, r):
         r = max(0.0, min(r, min(w, h) / 2.0))
@@ -2452,15 +2366,8 @@ class PhoneScreenViewerWindow:
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()
         w, h = max(1, alloc.width), max(1, alloc.height)
-        cr.set_source_rgb(0.067, 0.094, 0.153)  # #111827 moldura interna
+        cr.set_source_rgb(0.020, 0.027, 0.043)  # #05070B fundo limpo
         cr.paint()
-
-        self._rounded_rect_path(cr, 1, 1, w - 2, h - 2, 16)
-        cr.set_source_rgb(0.020, 0.027, 0.043)  # #05070B vidro do ecrã
-        cr.fill_preserve()
-        cr.set_source_rgb(0.145, 0.192, 0.275)
-        cr.set_line_width(1.2)
-        cr.stroke()
 
         pb = self._pixbuf
         if pb is None:
@@ -2481,10 +2388,7 @@ class PhoneScreenViewerWindow:
         iw, ih = pb.get_width(), pb.get_height()
         if iw <= 0 or ih <= 0:
             return False
-        pad = 3
-        avail_w = max(1, w - pad * 2)
-        avail_h = max(1, h - pad * 2)
-        scale = min(avail_w / float(iw), avail_h / float(ih))
+        scale = min(w / float(iw), h / float(ih))
         dw = max(1, int(iw * scale))
         dh = max(1, int(ih * scale))
         dx = (w - dw) // 2
@@ -2493,12 +2397,8 @@ class PhoneScreenViewerWindow:
 
         scaled = pb.scale_simple(dw, dh, self.GdkPixbuf.InterpType.BILINEAR)
         if scaled is not None:
-            cr.save()
-            self._rounded_rect_path(cr, dx, dy, dw, dh, 13)
-            cr.clip()
             self.Gdk.cairo_set_source_pixbuf(cr, scaled, dx, dy)
             cr.paint()
-            cr.restore()
         return False
 
     def _to_norm(self, x, y):
@@ -2508,6 +2408,12 @@ class PhoneScreenViewerWindow:
         return nx, ny
 
     def _on_btn_press(self, _w, ev):
+        if ev.button == 3:
+            self._send_cmd({"cmd": "nav", "action": "back"})
+            return True
+        if ev.button == 2:
+            self._send_cmd({"cmd": "nav", "action": "home"})
+            return True
         if ev.button != 1:
             return False
         self._press_xy = (ev.x, ev.y)
