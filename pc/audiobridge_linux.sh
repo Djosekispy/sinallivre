@@ -1980,27 +1980,42 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
     ffmpeg_thread = None
 
     def close_ffmpeg():
-        nonlocal ffmpeg_proc
-        if ffmpeg_proc is not None:
+        nonlocal ffmpeg_proc, ffmpeg_thread
+        proc = ffmpeg_proc
+        th = ffmpeg_thread
+        ffmpeg_proc = None
+        ffmpeg_thread = None
+        if proc is not None:
             try:
-                if ffmpeg_proc.stdin:
-                    ffmpeg_proc.stdin.close()
+                if proc.stdin:
+                    proc.stdin.close()
             except Exception:
                 pass
             try:
-                ffmpeg_proc.terminate()
-                ffmpeg_proc.wait(timeout=1.0)
+                proc.terminate()
+                proc.wait(timeout=0.8)
             except Exception:
                 try:
-                    ffmpeg_proc.kill()
+                    proc.kill()
                 except Exception:
                     pass
-            ffmpeg_proc = None
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+        if th is not None and th is not threading.current_thread():
+            try:
+                th.join(timeout=0.4)
+            except Exception:
+                pass
 
     def start_ffmpeg():
         nonlocal ffmpeg_proc, ffmpeg_thread
-        if ffmpeg_proc is not None:
+        if ffmpeg_proc is not None and ffmpeg_proc.poll() is None:
             return True
+        if ffmpeg_proc is not None:
+            close_ffmpeg()
         if not shutil.which("ffmpeg"):
             return False
         cmd = [
@@ -2010,22 +2025,23 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
         ]
         try:
-            ffmpeg_proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
+            ffmpeg_proc = proc
         except Exception:
             ffmpeg_proc = None
             return False
 
-        def stdout_reader():
+        def stdout_reader(target_proc):
             data_buf = bytearray()
-            out_fd = ffmpeg_proc.stdout.fileno()
+            out_fd = target_proc.stdout.fileno()
             try:
-                while not stop_event.is_set() and ffmpeg_proc is not None:
+                while not stop_event.is_set() and ffmpeg_proc is target_proc:
                     chunk = os.read(out_fd, 65536)
                     if not chunk:
                         break
@@ -2047,7 +2063,7 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             except Exception:
                 pass
 
-        ffmpeg_thread = threading.Thread(target=stdout_reader, daemon=True)
+        ffmpeg_thread = threading.Thread(target=stdout_reader, args=(proc,), daemon=True)
         ffmpeg_thread.start()
         return True
 
@@ -2082,7 +2098,13 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
                     ffmpeg_proc.stdin.write(payload)
                     ffmpeg_proc.stdin.flush()
                 except Exception:
-                    break
+                    close_ffmpeg()
+                    if start_ffmpeg():
+                        try:
+                            ffmpeg_proc.stdin.write(payload)
+                            ffmpeg_proc.stdin.flush()
+                        except Exception:
+                            close_ffmpeg()
             else:
                 continue
     except OSError as exc:
@@ -2090,8 +2112,6 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             on_status(f"Ligação de ecrã terminada: {exc}")
     finally:
         close_ffmpeg()
-        if ffmpeg_thread is not None:
-            ffmpeg_thread.join(timeout=0.5)
 
 
 class PhoneScreenViewerWindow:

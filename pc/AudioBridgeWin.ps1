@@ -1701,7 +1701,15 @@ namespace AudioBridgeWin
                 catch (IOException ioEx)
                 {
                     var sockEx = ioEx.InnerException as SocketException;
-                    if (sockEx != null && sockEx.SocketErrorCode == SocketError.TimedOut)
+                    if (sockEx != null && (sockEx.SocketErrorCode == SocketError.TimedOut || sockEx.SocketErrorCode == SocketError.WouldBlock))
+                    {
+                        continue;
+                    }
+                    throw;
+                }
+                catch (SocketException sockEx)
+                {
+                    if (sockEx.SocketErrorCode == SocketError.TimedOut || sockEx.SocketErrorCode == SocketError.WouldBlock)
                     {
                         continue;
                     }
@@ -1722,9 +1730,28 @@ namespace AudioBridgeWin
             Process ffProc = null;
             Thread ffThread = null;
 
+            Action closeFfmpeg = delegate()
+            {
+                Process proc = ffProc;
+                Thread th = ffThread;
+                ffProc = null;
+                ffThread = null;
+                if (proc != null)
+                {
+                    try { proc.StandardInput.Close(); } catch { }
+                    try { if (!proc.HasExited) proc.Kill(); } catch { }
+                    try { proc.Dispose(); } catch { }
+                }
+                if (th != null && th != Thread.CurrentThread)
+                {
+                    try { th.Join(300); } catch { }
+                }
+            };
+
             Func<bool> ensureFfmpeg = delegate()
             {
-                if (ffProc != null) return true;
+                if (ffProc != null && !ffProc.HasExited) return true;
+                if (ffProc != null) closeFfmpeg();
                 string ffPath = FindFfmpeg(scriptDir);
                 if (ffPath == null) return false;
                 var psi = new ProcessStartInfo
@@ -1737,8 +1764,9 @@ namespace AudioBridgeWin
                     RedirectStandardError = true,
                     CreateNoWindow = true
                 };
-                ffProc = Process.Start(psi);
-                Stream stdout = ffProc.StandardOutput.BaseStream;
+                Process localProc = Process.Start(psi);
+                ffProc = localProc;
+                Stream stdout = localProc.StandardOutput.BaseStream;
                 ffThread = new Thread(delegate()
                 {
                     byte[] rbuf = new byte[65536];
@@ -1746,7 +1774,7 @@ namespace AudioBridgeWin
                     int accLen = 0;
                     try
                     {
-                        while (isActive() && !ffProc.HasExited)
+                        while (isActive() && ffProc == localProc && !localProc.HasExited)
                         {
                             int n = stdout.Read(rbuf, 0, rbuf.Length);
                             if (n <= 0) break;
@@ -1798,18 +1826,6 @@ namespace AudioBridgeWin
                 return true;
             };
 
-            Action closeFfmpeg = delegate()
-            {
-                if (ffProc != null)
-                {
-                    try { ffProc.StandardInput.Close(); } catch { }
-                    try { if (!ffProc.HasExited) ffProc.Kill(); } catch { }
-                    try { ffProc.Dispose(); } catch { }
-                    ffProc = null;
-                }
-                if (ffThread != null) { try { ffThread.Join(300); } catch { } ffThread = null; }
-            };
-
             try
             {
                 NetworkStream stream = client.GetStream();
@@ -1850,9 +1866,26 @@ namespace AudioBridgeWin
                             if (onStatus != null) onStatus("Instale ffmpeg.exe para H.264 ou aguarde JPEG.");
                             break;
                         }
-                        Stream stdin = ffProc.StandardInput.BaseStream;
-                        stdin.Write(payload, 0, payload.Length);
-                        stdin.Flush();
+                        try
+                        {
+                            Stream stdin = ffProc.StandardInput.BaseStream;
+                            stdin.Write(payload, 0, payload.Length);
+                            stdin.Flush();
+                        }
+                        catch
+                        {
+                            closeFfmpeg();
+                            if (ensureFfmpeg())
+                            {
+                                try
+                                {
+                                    Stream stdin = ffProc.StandardInput.BaseStream;
+                                    stdin.Write(payload, 0, payload.Length);
+                                    stdin.Flush();
+                                }
+                                catch { closeFfmpeg(); }
+                            }
+                        }
                     }
                 }
             }

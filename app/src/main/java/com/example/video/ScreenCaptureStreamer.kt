@@ -99,6 +99,7 @@ class ScreenCaptureStreamer(
             try {
                 val socket = connectTcpWithFallback(targetIp, videoPort).apply {
                     tcpNoDelay = true
+                    keepAlive = true
                     sendBufferSize = 512 * 1024
                     soTimeout = 1500
                 }
@@ -120,31 +121,13 @@ class ScreenCaptureStreamer(
                 Log.i(TAG, "A transmitir ecrã para $targetIp:$videoPort ($codec)")
 
                 if (codec == StreamCodec.H264) {
-                    var lastDims: Triple<Int, Int, Int>? = null
-                    while (active.get() && currentCoroutineContext().isActive) {
-                        val (width, height, densityDpi) = computeCaptureDimensions()
-                        if (lastDims != null && (lastDims.first != width || lastDims.second != height)) {
-                            sendFrame(AudioConstants.VIDEO_MAGIC_RESET, byteArrayOf(0, 0, 0, 1))
-                        }
-                        lastDims = Triple(width, height, densityDpi)
-                        Log.i(TAG, "Captura H.264 configurada para ${width}x${height}")
-                        val h264Ok = runH264StreamLoop(mediaProjection, width, height, densityDpi)
-                        if (!active.get() || !currentCoroutineContext().isActive) break
-                        if (!h264Ok) {
-                            Log.w(TAG, "Fallback para JPEG após falha no codificador H.264")
-                            while (active.get() && currentCoroutineContext().isActive) {
-                                val (jw, jh, jdpi) = computeCaptureDimensions()
-                                runJpegStreamLoop(mediaProjection, jw, jh, jdpi)
-                            }
-                            break
-                        }
+                    val h264Ok = runH264StreamLoop(mediaProjection)
+                    if (active.get() && currentCoroutineContext().isActive && !h264Ok) {
+                        Log.w(TAG, "Fallback para JPEG após falha no codificador H.264")
+                        runJpegStreamLoop(mediaProjection)
                     }
                 } else {
-                    while (active.get() && currentCoroutineContext().isActive) {
-                        val (width, height, densityDpi) = computeCaptureDimensions()
-                        Log.i(TAG, "Captura JPEG configurada para ${width}x${height}")
-                        runJpegStreamLoop(mediaProjection, width, height, densityDpi)
-                    }
+                    runJpegStreamLoop(mediaProjection)
                 }
             } catch (e: Exception) {
                 if (active.get()) {
@@ -261,43 +244,71 @@ class ScreenCaptureStreamer(
         return Triple(targetW, targetH, densityDpi.coerceAtLeast(160))
     }
 
-    private suspend fun runH264StreamLoop(
+    private fun ensureOrUpdateVirtualDisplay(
         projection: MediaProjection,
         width: Int,
         height: Int,
-        densityDpi: Int
-    ): Boolean {
-        val codec = try {
-            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { encoder ->
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
-                }
-                encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Codificador H.264 indisponível: ${e.message}")
-            return false
-        }
-
-        return try {
-            mediaCodec = codec
-            val surface = codec.createInputSurface()
-            inputSurface = surface
-            codec.start()
-
+        densityDpi: Int,
+        surface: Surface,
+        handler: Handler? = null
+    ) {
+        val existing = virtualDisplay
+        if (existing == null) {
             virtualDisplay = projection.createVirtualDisplay(
-                "SinalLivreScreenH264",
+                "SinalLivreScreen",
                 width,
                 height,
                 densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 surface,
                 null,
-                null
+                handler
             )
+        } else {
+            existing.resize(width, height, densityDpi)
+            existing.surface = surface
+        }
+    }
+
+    private fun createConfiguredH264Encoder(width: Int, height: Int): Pair<MediaCodec, Surface> {
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
+                setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
+            }
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = encoder.createInputSurface()
+            encoder.start()
+            return Pair(encoder, surface)
+        } catch (e: Exception) {
+            try {
+                encoder.release()
+            } catch (_: Exception) {}
+            throw e
+        }
+    }
+
+    private suspend fun runH264StreamLoop(projection: MediaProjection): Boolean {
+        var (width, height, densityDpi) = computeCaptureDimensions()
+        Log.i(TAG, "Captura H.264 configurada para ${width}x${height}")
+
+        val initial = try {
+            createConfiguredH264Encoder(width, height)
+        } catch (e: Exception) {
+            Log.w(TAG, "Codificador H.264 indisponível: ${e.message}")
+            return false
+        }
+
+        var codec = initial.first
+        var surface = initial.second
+        mediaCodec = codec
+        inputSurface = surface
+
+        return try {
+            ensureOrUpdateVirtualDisplay(projection, width, height, densityDpi, surface)
 
             val bufferInfo = MediaCodec.BufferInfo()
             var cachedConfig: ByteArray? = null
@@ -307,12 +318,44 @@ class ScreenCaptureStreamer(
                 val nowMs = System.currentTimeMillis()
                 if (nowMs - lastDimCheckMs >= 250L) {
                     lastDimCheckMs = nowMs
-                    val (curW, curH, _) = computeCaptureDimensions()
+                    val (curW, curH, curDpi) = computeCaptureDimensions()
                     if (curW != width || curH != height) {
                         Log.i(TAG, "Orientação alterada (H.264): ${width}x${height} -> ${curW}x${curH}")
-                        break
+                        val next = try {
+                            createConfiguredH264Encoder(curW, curH)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Falha ao reconfigurar H.264 na rotação (${curW}x${curH}): ${e.message}")
+                            return false
+                        }
+
+                        // Informa o PC para reiniciar o pipe H.264 mantendo a mesma ligação TCP e VirtualDisplay
+                        sendFrame(AudioConstants.VIDEO_MAGIC_RESET, byteArrayOf(0, 0, 0, 1))
+                        ensureOrUpdateVirtualDisplay(projection, curW, curH, curDpi, next.second)
+
+                        val oldCodec = codec
+                        val oldSurface = surface
+                        codec = next.first
+                        surface = next.second
+                        mediaCodec = codec
+                        inputSurface = surface
+                        cachedConfig = null
+                        width = curW
+                        height = curH
+                        densityDpi = curDpi
+
+                        try {
+                            oldCodec.stop()
+                        } catch (_: Exception) {}
+                        try {
+                            oldCodec.release()
+                        } catch (_: Exception) {}
+                        try {
+                            oldSurface.release()
+                        } catch (_: Exception) {}
+                        continue
                     }
                 }
+
                 val outIndex = codec.dequeueOutputBuffer(bufferInfo, 25_000L)
                 when {
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -364,107 +407,125 @@ class ScreenCaptureStreamer(
     }
 
     @SuppressLint("WrongConstant")
-    private suspend fun runJpegStreamLoop(
-        projection: MediaProjection,
-        width: Int,
-        height: Int,
-        densityDpi: Int
-    ) {
+    private suspend fun runJpegStreamLoop(projection: MediaProjection) {
         val thread = HandlerThread("SinalLivreJpegCapture").apply { start() }
         imageThread = thread
         val handler = Handler(thread.looper)
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
 
         val baos = ByteArrayOutputStream(64 * 1024)
         var lastCaptureAtMs = 0L
         var reusableBitmap: Bitmap? = null
         var tightPixelBuffer: ByteArray? = null
+        val jpegSwapLock = Any()
 
-        reader.setOnImageAvailableListener({ r ->
-            val image = try {
-                r.acquireLatestImage()
-            } catch (_: Exception) {
-                null
-            } ?: return@setOnImageAvailableListener
+        fun createAndBindReader(w: Int, h: Int, dpi: Int) {
+            val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            newReader.setOnImageAvailableListener({ r ->
+                val image = try {
+                    r.acquireLatestImage()
+                } catch (_: Exception) {
+                    null
+                } ?: return@setOnImageAvailableListener
 
+                try {
+                    if (!active.get()) return@setOnImageAvailableListener
+                    synchronized(jpegSwapLock) {
+                        if (imageReader !== r) return@setOnImageAvailableListener
+                        val now = System.currentTimeMillis()
+                        if (now - lastCaptureAtMs < JPEG_MIN_INTERVAL_MS) return@setOnImageAvailableListener
+                        lastCaptureAtMs = now
+
+                        val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
+                        val buffer = plane.buffer
+                        val pixelStride = plane.pixelStride
+                        val rowStride = plane.rowStride
+                        if (pixelStride <= 0) return@setOnImageAvailableListener
+
+                        val bmp = reusableBitmap?.takeIf { it.width == w && it.height == h }
+                            ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also {
+                                reusableBitmap?.recycle()
+                                reusableBitmap = it
+                            }
+
+                        val tightRowBytes = w * pixelStride
+                        val tightTotalBytes = tightRowBytes * h
+                        buffer.rewind()
+
+                        if (rowStride == tightRowBytes && buffer.remaining() >= tightTotalBytes) {
+                            bmp.copyPixelsFromBuffer(buffer)
+                        } else {
+                            val pixels = tightPixelBuffer?.takeIf { it.size == tightTotalBytes }
+                                ?: ByteArray(tightTotalBytes).also { tightPixelBuffer = it }
+                            val limit = buffer.limit()
+                            for (row in 0 until h) {
+                                val rowStart = row * rowStride
+                                if (rowStart + tightRowBytes > limit) break
+                                buffer.position(rowStart)
+                                buffer.get(pixels, row * tightRowBytes, tightRowBytes)
+                            }
+                            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
+                        }
+
+                        baos.reset()
+                        bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+                        val jpegBytes = baos.toByteArray()
+                        if (jpegBytes.isNotEmpty()) {
+                            sendFrame(AudioConstants.VIDEO_MAGIC_JPEG, jpegBytes)
+                            _framesSentCount.value = _framesSentCount.value + 1L
+                        }
+                    }
+                } catch (ioEx: java.io.IOException) {
+                    if (active.get()) {
+                        Log.w(TAG, "Ligação encerrada no stream JPEG: ${ioEx.message}")
+                        active.set(false)
+                    }
+                } catch (e: Exception) {
+                    if (active.get() && imageReader === r) {
+                        Log.w(TAG, "Frame JPEG ignorado: ${e.message}")
+                    }
+                } finally {
+                    try {
+                        image.close()
+                    } catch (_: Exception) {}
+                }
+            }, handler)
+
+            val oldReader: ImageReader?
+            synchronized(jpegSwapLock) {
+                oldReader = imageReader
+                imageReader = newReader
+                ensureOrUpdateVirtualDisplay(projection, w, h, dpi, newReader.surface, handler)
+            }
             try {
-                if (!active.get()) return@setOnImageAvailableListener
-                val now = System.currentTimeMillis()
-                if (now - lastCaptureAtMs < JPEG_MIN_INTERVAL_MS) return@setOnImageAvailableListener
-                lastCaptureAtMs = now
-
-                val plane = image.planes.firstOrNull() ?: return@setOnImageAvailableListener
-                val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
-                val rowStride = plane.rowStride
-                if (pixelStride <= 0) return@setOnImageAvailableListener
-
-                val bmp = reusableBitmap?.takeIf { it.width == width && it.height == height }
-                    ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-                        reusableBitmap?.recycle()
-                        reusableBitmap = it
-                    }
-
-                val tightRowBytes = width * pixelStride
-                val tightTotalBytes = tightRowBytes * height
-                buffer.rewind()
-
-                if (rowStride == tightRowBytes && buffer.remaining() >= tightTotalBytes) {
-                    bmp.copyPixelsFromBuffer(buffer)
-                } else {
-                    val pixels = tightPixelBuffer?.takeIf { it.size == tightTotalBytes }
-                        ?: ByteArray(tightTotalBytes).also { tightPixelBuffer = it }
-                    val limit = buffer.limit()
-                    for (row in 0 until height) {
-                        val rowStart = row * rowStride
-                        if (rowStart + tightRowBytes > limit) break
-                        buffer.position(rowStart)
-                        buffer.get(pixels, row * tightRowBytes, tightRowBytes)
-                    }
-                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
-                }
-
-                baos.reset()
-                bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
-                val jpegBytes = baos.toByteArray()
-                if (jpegBytes.isNotEmpty()) {
-                    sendFrame(AudioConstants.VIDEO_MAGIC_JPEG, jpegBytes)
-                    _framesSentCount.value = _framesSentCount.value + 1L
-                }
-            } catch (e: Exception) {
-                if (active.get()) {
-                    Log.w(TAG, "Erro ao enviar frame JPEG: ${e.message}")
-                    active.set(false)
-                }
-            } finally {
-                image.close()
-            }
-        }, handler)
-
-        virtualDisplay = projection.createVirtualDisplay(
-            "SinalLivreScreenJpeg",
-            width,
-            height,
-            densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            handler
-        )
-
-        while (active.get() && currentCoroutineContext().isActive) {
-            kotlinx.coroutines.delay(220L)
-            val (curW, curH, _) = computeCaptureDimensions()
-            if (curW != width || curH != height) {
-                Log.i(TAG, "Orientação alterada (JPEG): ${width}x${height} -> ${curW}x${curH}")
-                break
-            }
+                oldReader?.setOnImageAvailableListener(null, null)
+                oldReader?.close()
+            } catch (_: Exception) {}
         }
 
-        reusableBitmap?.recycle()
-        tightPixelBuffer = null
-        releaseJpegResources()
+        try {
+            var (width, height, densityDpi) = computeCaptureDimensions()
+            Log.i(TAG, "Captura JPEG configurada para ${width}x${height}")
+            createAndBindReader(width, height, densityDpi)
+
+            while (active.get() && currentCoroutineContext().isActive) {
+                kotlinx.coroutines.delay(220L)
+                val (curW, curH, curDpi) = computeCaptureDimensions()
+                if (curW != width || curH != height) {
+                    Log.i(TAG, "Orientação alterada (JPEG): ${width}x${height} -> ${curW}x${curH}")
+                    width = curW
+                    height = curH
+                    densityDpi = curDpi
+                    createAndBindReader(width, height, densityDpi)
+                }
+            }
+        } finally {
+            synchronized(jpegSwapLock) {
+                reusableBitmap?.recycle()
+                reusableBitmap = null
+                tightPixelBuffer = null
+            }
+            releaseJpegResources()
+        }
     }
 
     private fun extractCsdBytes(buffer: ByteBuffer?): ByteArray {
@@ -522,11 +583,6 @@ class ScreenCaptureStreamer(
 
     private fun releaseEncoderResources() {
         try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {}
-        virtualDisplay = null
-
-        try {
             mediaCodec?.stop()
         } catch (_: Exception) {}
         try {
@@ -542,11 +598,7 @@ class ScreenCaptureStreamer(
 
     private fun releaseJpegResources() {
         try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {}
-        virtualDisplay = null
-
-        try {
+            imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
         } catch (_: Exception) {}
         imageReader = null
@@ -557,9 +609,17 @@ class ScreenCaptureStreamer(
         imageThread = null
     }
 
+    private fun releaseVirtualDisplay() {
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {}
+        virtualDisplay = null
+    }
+
     private fun stopResourcesOnly() {
         active.set(false)
         _isStreaming.value = false
+        releaseVirtualDisplay()
         releaseEncoderResources()
         releaseJpegResources()
         synchronized(sendLock) {
