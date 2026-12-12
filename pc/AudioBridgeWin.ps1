@@ -1757,7 +1757,7 @@ namespace AudioBridgeWin
                 var psi = new ProcessStartInfo
                 {
                     FileName = ffPath,
-                    Arguments = "-hide_banner -loglevel error -fflags nobuffer -flags low_delay -f h264 -i pipe:0 -f image2pipe -vcodec mjpeg -q:v 5 pipe:1",
+                    Arguments = "-hide_banner -loglevel error -fflags nobuffer+flush_packets -flags low_delay -probesize 32 -analyzeduration 0 -f h264 -i pipe:0 -f image2pipe -vcodec mjpeg -q:v 5 pipe:1",
                     UseShellExecute = false,
                     RedirectStandardInput = true,
                     RedirectStandardOutput = true,
@@ -1909,15 +1909,111 @@ namespace AudioBridgeWin
         }
     }
 
+    internal static class UsbDeviceTools
+    {
+        public static string FindTool(string exeName, string scriptDir)
+        {
+            try
+            {
+                var candidates = new List<string>();
+                if (!string.IsNullOrEmpty(scriptDir))
+                {
+                    candidates.Add(Path.Combine(scriptDir, exeName));
+                    candidates.Add(Path.Combine(scriptDir, "platform-tools", exeName));
+                }
+                candidates.Add(Path.Combine(Directory.GetCurrentDirectory(), exeName));
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                string[] dirs = pathEnv.Split(';');
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string d = dirs[i].Trim();
+                    if (d.Length > 0) candidates.Add(Path.Combine(d, exeName));
+                }
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (!string.IsNullOrEmpty(localApp))
+                {
+                    candidates.Add(Path.Combine(localApp, "Android", "Sdk", "platform-tools", exeName));
+                }
+                string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(userProf))
+                {
+                    candidates.Add(Path.Combine(userProf, "Downloads", "platform-tools", exeName));
+                }
+                candidates.Add(Path.Combine("C:\\platform-tools", exeName));
+                candidates.Add(Path.Combine("C:\\scrcpy", exeName));
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (File.Exists(candidates[i])) return candidates[i];
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static string FindAdb(string scriptDir)
+        {
+            string adb = FindTool("adb.exe", scriptDir);
+            if (adb != null) return adb;
+            string sc = FindTool("scrcpy.exe", scriptDir);
+            if (sc != null)
+            {
+                string near = Path.Combine(Path.GetDirectoryName(sc), "adb.exe");
+                if (File.Exists(near)) return near;
+            }
+            return null;
+        }
+
+        public static void ListUsbDevices(string scriptDir, out List<string> authorized, out List<string> unauthorized)
+        {
+            authorized = new List<string>();
+            unauthorized = new List<string>();
+            string adb = FindAdb(scriptDir);
+            if (adb == null) return;
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = adb,
+                    Arguments = "devices",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(1800);
+                    string[] lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 1; i < lines.Length; i++)
+                    {
+                        string[] parts = lines[i].Trim().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length < 2) continue;
+                        string ser = parts[0], st = parts[1];
+                        if (ser.Contains(":") && !ser.StartsWith("emulator-")) continue;
+                        if (st == "device") authorized.Add(ser);
+                        else if (st == "unauthorized") unauthorized.Add(ser);
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
     public sealed class PhoneScreenViewerForm : Form
     {
         private readonly string _scriptDir;
         private readonly Label _statusLbl;
         private readonly BufferedCanvasPanel _canvas;
         private readonly object _connLock = new object();
+        private readonly object _usbProcLock = new object();
         private TcpClient _client;
         private NetworkStream _stream;
         private volatile bool _active = false;
+        private volatile string _usbSerial = null;
+        private readonly List<Process> _usbProcs = new List<Process>();
+        private int _usbDevW = 0;
+        private int _usbDevH = 0;
         private Bitmap _currentBmp;
         private RectangleF _drawRect = new RectangleF(0, 0, 1, 1);
         private Point _pressPt;
@@ -1925,6 +2021,7 @@ namespace AudioBridgeWin
         private bool _dragging = false;
         private int _orientState = 0; // 0 = indefinido, 1 = retrato, 2 = paisagem
         private int _aspectTenths = 0;
+        public event Action<string> UserClosed;
 
         public PhoneScreenViewerForm(string scriptDir)
         {
@@ -2001,12 +2098,18 @@ namespace AudioBridgeWin
             {
                 if (e.CloseReason == CloseReason.UserClosing)
                 {
+                    string closedUsb = _usbSerial;
                     CloseStream();
+                    if (UserClosed != null) { try { UserClosed(closedUsb); } catch { } }
                     e.Cancel = true;
                     Hide();
                 }
             };
         }
+
+        public bool IsActiveSession { get { return _active; } }
+        public bool IsWifiConnected { get { lock (_connLock) { return _active && _client != null; } } }
+        public string ActiveUsbSerial { get { return _active ? _usbSerial : null; } }
 
         private void SetConnectionBadge(bool connected)
         {
@@ -2072,6 +2175,21 @@ namespace AudioBridgeWin
             Size = new Size(Math.Max(240, targetScreenW + chromeW), Math.Max(240, targetScreenH + chromeH));
         }
 
+        private void KillUsbProcs()
+        {
+            List<Process> copy;
+            lock (_usbProcLock)
+            {
+                copy = new List<Process>(_usbProcs);
+                _usbProcs.Clear();
+            }
+            for (int i = 0; i < copy.Count; i++)
+            {
+                try { if (!copy[i].HasExited) copy[i].Kill(); } catch { }
+                try { copy[i].Dispose(); } catch { }
+            }
+        }
+
         public void CloseStream()
         {
             CloseStream(true);
@@ -2080,6 +2198,8 @@ namespace AudioBridgeWin
         private void CloseStream(bool notifyUi)
         {
             _active = false;
+            _usbSerial = null;
+            KillUsbProcs();
             lock (_connLock)
             {
                 if (_client != null) { try { _client.Close(); } catch { } _client = null; }
@@ -2089,6 +2209,31 @@ namespace AudioBridgeWin
             {
                 try { BeginInvoke((Action)delegate { ResetToStandby(); }); } catch { }
             }
+        }
+
+        private bool PushFrameBytes(byte[] raw)
+        {
+            try
+            {
+                using (var ms = new MemoryStream(raw))
+                {
+                    var bmp = new Bitmap(ms);
+                    if (IsHandleCreated && !IsDisposed)
+                    {
+                        BeginInvoke((Action)delegate
+                        {
+                            if (_currentBmp != null) _currentBmp.Dispose();
+                            _currentBmp = bmp;
+                            AdaptWindowOrientation(bmp.Width, bmp.Height);
+                            _canvas.Invalidate();
+                        });
+                        return true;
+                    }
+                    bmp.Dispose();
+                }
+            }
+            catch { }
+            return false;
         }
 
         public void AttachConnection(TcpClient client, string remoteIp)
@@ -2124,37 +2269,16 @@ namespace AudioBridgeWin
                     delegate() { return _active; },
                     _scriptDir,
                     "",
-                    delegate(byte[] jpg)
-                    {
-                        try
-                        {
-                            using (var ms = new MemoryStream(jpg))
-                            {
-                                var bmp = new Bitmap(ms);
-                                if (IsHandleCreated && !IsDisposed)
-                                {
-                                    BeginInvoke((Action)delegate
-                                    {
-                                        if (_currentBmp != null) _currentBmp.Dispose();
-                                        _currentBmp = bmp;
-                                        AdaptWindowOrientation(bmp.Width, bmp.Height);
-                                        _canvas.Invalidate();
-                                    });
-                                }
-                                else { bmp.Dispose(); }
-                            }
-                        }
-                        catch { }
-                    },
+                    delegate(byte[] jpg) { PushFrameBytes(jpg); },
                     delegate(string msg)
                     {
-                        if (IsHandleCreated && !IsDisposed)
+                        if (_usbSerial == null && IsHandleCreated && !IsDisposed)
                         {
                             BeginInvoke((Action)delegate { ResetToStandby(); });
                         }
                     }
                 );
-                if (IsHandleCreated && !IsDisposed)
+                if (_usbSerial == null && IsHandleCreated && !IsDisposed)
                 {
                     BeginInvoke((Action)delegate { ResetToStandby(); });
                 }
@@ -2163,8 +2287,338 @@ namespace AudioBridgeWin
             t.Start();
         }
 
+        private string QueryUsbOrientation(string adb, string serial)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = adb,
+                    Arguments = "-s " + serial + " shell dumpsys input",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    CreateNoWindow = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string outStr = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(1200);
+                    string[] lines = outStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (lines[i].Contains("SurfaceOrientation"))
+                        {
+                            int idx = lines[i].LastIndexOf(':');
+                            if (idx >= 0) return lines[i].Substring(idx + 1).Trim();
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public void AttachUsbDevice(string serial)
+        {
+            string adb = UsbDeviceTools.FindAdb(_scriptDir);
+            if (adb == null || string.IsNullOrEmpty(serial)) return;
+            CloseStream(false);
+            _active = true;
+            _usbSerial = serial;
+
+            if (IsHandleCreated && !IsDisposed)
+            {
+                BeginInvoke((Action)delegate
+                {
+                    SetConnectionBadge(true);
+                    Show();
+                    BringToFront();
+                });
+            }
+
+            var t = new Thread(delegate()
+            {
+                try
+                {
+                    var psiWm = new ProcessStartInfo
+                    {
+                        FileName = adb,
+                        Arguments = "-s " + serial + " shell wm size",
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        CreateNoWindow = true
+                    };
+                    using (var pw = Process.Start(psiWm))
+                    {
+                        string outWm = pw.StandardOutput.ReadToEnd();
+                        pw.WaitForExit(1500);
+                        string[] wlines = outWm.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        for (int i = wlines.Length - 1; i >= 0; i--)
+                        {
+                            int colon = wlines[i].LastIndexOf(':');
+                            if (colon >= 0)
+                            {
+                                string[] dims = wlines[i].Substring(colon + 1).Trim().Split('x');
+                                int dw, dh;
+                                if (dims.Length == 2 && int.TryParse(dims[0], out dw) && int.TryParse(dims[1], out dh))
+                                {
+                                    _usbDevW = dw; _usbDevH = dh;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                string ffPath = VideoStreamDecoder.FindFfmpeg(_scriptDir);
+                string scrcpyPath = UsbDeviceTools.FindTool("scrcpy.exe", _scriptDir);
+                bool screencapOnly = (ffPath == null);
+
+                while (_active && _usbSerial == serial)
+                {
+                    if (!screencapOnly)
+                    {
+                        string curOrient = QueryUsbOrientation(adb, serial);
+                        int framesOk = 0;
+                        long startedAt = Environment.TickCount;
+                        bool rotStop = false;
+                        Process srProc = null;
+                        Process ffProc = null;
+                        try
+                        {
+                            srProc = Process.Start(new ProcessStartInfo
+                            {
+                                FileName = adb,
+                                Arguments = "-s " + serial + " exec-out screenrecord --output-format=h264 --bit-rate 4000000 --time-limit 180 -",
+                                UseShellExecute = false,
+                                RedirectStandardOutput = true,
+                                RedirectStandardError = true,
+                                CreateNoWindow = true
+                            });
+                            ffProc = Process.Start(new ProcessStartInfo
+                            {
+                                FileName = ffPath,
+                                Arguments = "-hide_banner -loglevel error -fflags nobuffer+flush_packets -flags low_delay -probesize 32 -analyzeduration 0 -f h264 -i pipe:0 -f image2pipe -vcodec mjpeg -q:v 5 pipe:1",
+                                UseShellExecute = false,
+                                RedirectStandardInput = true,
+                                RedirectStandardOutput = true,
+                                RedirectStandardError = true,
+                                CreateNoWindow = true
+                            });
+                            lock (_usbProcLock) { _usbProcs.Add(srProc); _usbProcs.Add(ffProc); }
+
+                            var pipeThread = new Thread(delegate()
+                            {
+                                byte[] pbuf = new byte[65536];
+                                try
+                                {
+                                    Stream srOut = srProc.StandardOutput.BaseStream;
+                                    Stream ffIn = ffProc.StandardInput.BaseStream;
+                                    while (_active && !srProc.HasExited && !ffProc.HasExited)
+                                    {
+                                        int n = srOut.Read(pbuf, 0, pbuf.Length);
+                                        if (n <= 0) break;
+                                        ffIn.Write(pbuf, 0, n);
+                                        ffIn.Flush();
+                                    }
+                                }
+                                catch { }
+                                try { ffProc.StandardInput.Close(); } catch { }
+                            });
+                            pipeThread.IsBackground = true;
+                            pipeThread.Start();
+
+                            var rotThread = new Thread(delegate()
+                            {
+                                string lastO = curOrient;
+                                while (_active && !rotStop && !srProc.HasExited)
+                                {
+                                    Thread.Sleep(300);
+                                    string nextO = QueryUsbOrientation(adb, serial);
+                                    if (nextO != null && lastO != null && nextO != lastO)
+                                    {
+                                        KillUsbProcs();
+                                        break;
+                                    }
+                                    if (nextO != null) lastO = nextO;
+                                }
+                            });
+                            rotThread.IsBackground = true;
+                            rotThread.Start();
+
+                            Stream stdout = ffProc.StandardOutput.BaseStream;
+                            byte[] rbuf = new byte[65536];
+                            byte[] acc = new byte[512 * 1024];
+                            int accLen = 0;
+                            while (_active && _usbSerial == serial && !ffProc.HasExited)
+                            {
+                                int n = stdout.Read(rbuf, 0, rbuf.Length);
+                                if (n <= 0) break;
+                                if (accLen + n > acc.Length)
+                                {
+                                    byte[] big = new byte[Math.Max(acc.Length * 2, accLen + n)];
+                                    Buffer.BlockCopy(acc, 0, big, 0, accLen);
+                                    acc = big;
+                                }
+                                Buffer.BlockCopy(rbuf, 0, acc, accLen, n);
+                                accLen += n;
+                                while (true)
+                                {
+                                    int soi = -1;
+                                    for (int i = 0; i < accLen - 1; i++) { if (acc[i] == 0xFF && acc[i + 1] == 0xD8) { soi = i; break; } }
+                                    if (soi < 0) { if (accLen > 2) { acc[0] = acc[accLen - 1]; accLen = 1; } break; }
+                                    if (soi > 0) { Buffer.BlockCopy(acc, soi, acc, 0, accLen - soi); accLen -= soi; }
+                                    int eoi = -1;
+                                    for (int i = 2; i < accLen - 1; i++) { if (acc[i] == 0xFF && acc[i + 1] == 0xD9) { eoi = i; break; } }
+                                    if (eoi < 0) break;
+                                    int jpgLen = eoi + 2;
+                                    byte[] jpg = new byte[jpgLen];
+                                    Buffer.BlockCopy(acc, 0, jpg, 0, jpgLen);
+                                    Buffer.BlockCopy(acc, jpgLen, acc, 0, accLen - jpgLen);
+                                    accLen -= jpgLen;
+                                    if (PushFrameBytes(jpg)) framesOk++;
+                                }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            rotStop = true;
+                            KillUsbProcs();
+                        }
+
+                        if (!_active || _usbSerial != serial) break;
+                        List<string> authNow, unauthNow;
+                        UsbDeviceTools.ListUsbDevices(_scriptDir, out authNow, out unauthNow);
+                        if (!authNow.Contains(serial)) break;
+
+                        if (framesOk == 0 && (Environment.TickCount - startedAt) < 4000)
+                        {
+                            if (scrcpyPath != null)
+                            {
+                                try
+                                {
+                                    if (IsHandleCreated && !IsDisposed) { BeginInvoke((Action)delegate { Hide(); }); }
+                                    var sp = Process.Start(new ProcessStartInfo
+                                    {
+                                        FileName = scrcpyPath,
+                                        Arguments = "-s " + serial + " --window-title \"SinalLivre — Telemovel\"",
+                                        UseShellExecute = false,
+                                        CreateNoWindow = true
+                                    });
+                                    lock (_usbProcLock) { _usbProcs.Add(sp); }
+                                    while (_active && !sp.HasExited) Thread.Sleep(250);
+                                    break;
+                                }
+                                catch { screencapOnly = true; }
+                            }
+                            else { screencapOnly = true; }
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            using (var p = Process.Start(new ProcessStartInfo
+                            {
+                                FileName = adb,
+                                Arguments = "-s " + serial + " exec-out screencap -p",
+                                UseShellExecute = false,
+                                RedirectStandardOutput = true,
+                                CreateNoWindow = true
+                            }))
+                            using (var ms = new MemoryStream())
+                            {
+                                p.StandardOutput.BaseStream.CopyTo(ms);
+                                p.WaitForExit(3000);
+                                byte[] png = ms.ToArray();
+                                if (p.ExitCode == 0 && png.Length > 64) { PushFrameBytes(png); }
+                                else
+                                {
+                                    List<string> authNow, unauthNow;
+                                    UsbDeviceTools.ListUsbDevices(_scriptDir, out authNow, out unauthNow);
+                                    if (!authNow.Contains(serial)) break;
+                                    Thread.Sleep(250);
+                                }
+                            }
+                        }
+                        catch { break; }
+                        Thread.Sleep(30);
+                    }
+                }
+
+                if (_usbSerial == serial)
+                {
+                    _usbSerial = null;
+                    _active = false;
+                    if (IsHandleCreated && !IsDisposed) { BeginInvoke((Action)delegate { ResetToStandby(); }); }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void SendAdbInput(string inputArgs)
+        {
+            string serial = _usbSerial;
+            string adb = UsbDeviceTools.FindAdb(_scriptDir);
+            if (serial == null || adb == null) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    using (var p = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = adb,
+                        Arguments = "-s " + serial + " shell input " + inputArgs,
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    }))
+                    {
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private void GetUsbPixelCoords(double nx, double ny, out int px, out int py)
+        {
+            int iw = (_currentBmp != null) ? _currentBmp.Width : 1080;
+            int ih = (_currentBmp != null) ? _currentBmp.Height : 1920;
+            int tw = iw, th = ih;
+            if (_usbDevW > 0 && _usbDevH > 0)
+            {
+                int shortS = Math.Min(_usbDevW, _usbDevH);
+                int longS = Math.Max(_usbDevW, _usbDevH);
+                if (iw > ih) { tw = longS; th = shortS; } else { tw = shortS; th = longS; }
+            }
+            px = (int)Math.Round(nx * Math.Max(1, tw));
+            py = (int)Math.Round(ny * Math.Max(1, th));
+        }
+
         private void SendJson(string json)
         {
+            if (_usbSerial != null)
+            {
+                if (json.Contains("\"cmd\":\"backspace\"")) { SendAdbInput("keyevent 67"); }
+                else if (json.Contains("\"action\":\"back\"")) { SendAdbInput("keyevent 4"); }
+                else if (json.Contains("\"action\":\"home\"")) { SendAdbInput("keyevent 3"); }
+                else if (json.Contains("\"cmd\":\"text\""))
+                {
+                    int idx = json.IndexOf("\"value\":\"");
+                    if (idx >= 0)
+                    {
+                        string val = json.Substring(idx + 9);
+                        if (val.EndsWith("\"}")) val = val.Substring(0, val.Length - 2);
+                        val = val.Replace("\\\"", "\"").Replace("\\\\", "\\").Replace(" ", "%s");
+                        if (!string.IsNullOrEmpty(val)) SendAdbInput("text \"" + val + "\"");
+                    }
+                }
+                return;
+            }
+
             byte[] data = Encoding.UTF8.GetBytes(json + "\n");
             lock (_connLock)
             {
@@ -2258,6 +2712,25 @@ namespace AudioBridgeWin
             _dragging = false;
             double dist = Math.Sqrt(Math.Pow(e.X - _pressPt.X, 2) + Math.Pow(e.Y - _pressPt.Y, 2));
             PointF p1 = ToNormalized(_pressPt);
+            if (_usbSerial != null)
+            {
+                if (dist < 14.0)
+                {
+                    int px, py;
+                    GetUsbPixelCoords(p1.X, p1.Y, out px, out py);
+                    SendAdbInput(string.Format("tap {0} {1}", px, py));
+                }
+                else
+                {
+                    PointF p2 = ToNormalized(e.Location);
+                    int x1, y1, x2, y2;
+                    GetUsbPixelCoords(p1.X, p1.Y, out x1, out y1);
+                    GetUsbPixelCoords(p2.X, p2.Y, out x2, out y2);
+                    int ms = Math.Max(120, Math.Min(900, Environment.TickCount - (int)_pressTicks));
+                    SendAdbInput(string.Format("swipe {0} {1} {2} {3} {4}", x1, y1, x2, y2, ms));
+                }
+                return;
+            }
             if (dist < 14.0)
             {
                 SendJson(string.Format(
@@ -2756,6 +3229,9 @@ namespace AudioBridgeWin
         private readonly Icon _inactiveIcon;
         private PhoneScreenViewerForm _phoneViewer;
         private ClassroomTvForm _tvForm;
+        private volatile bool _usbWatcherStop = false;
+        private volatile string _dismissedUsbSerial = null;
+        private readonly HashSet<string> _warnedUnauthUsb = new HashSet<string>();
 
         public TrayApplicationContext(AudioBridgeEngine engine)
         {
@@ -2848,11 +3324,24 @@ namespace AudioBridgeWin
             _tvModeItem.Click += delegate { OpenTvWindow(); };
 
             _phoneScreenItem = new ToolStripMenuItem("Ecra do Telemovel...");
-            _phoneScreenItem.Click += delegate { GetOrCreatePhoneViewer().Show(); };
+            _phoneScreenItem.Click += delegate
+            {
+                _dismissedUsbSerial = null;
+                var viewer = GetOrCreatePhoneViewer();
+                viewer.Show();
+                viewer.BringToFront();
+                if (!viewer.IsActiveSession)
+                {
+                    List<string> auth, unauth;
+                    UsbDeviceTools.ListUsbDevices(_engine.ScriptDirectory, out auth, out unauth);
+                    if (auth.Count > 0) viewer.AttachUsbDevice(auth[0]);
+                }
+            };
 
             var exitItem = new ToolStripMenuItem("Sair");
             exitItem.Click += delegate
             {
+                _usbWatcherStop = true;
                 if (_phoneViewer != null) { try { _phoneViewer.CloseStream(); _phoneViewer.Dispose(); } catch { } }
                 if (_tvForm != null) { try { _tvForm.Dispose(); } catch { } }
                 _engine.Stop();
@@ -2912,6 +3401,54 @@ namespace AudioBridgeWin
 
             _engine.Start();
             UpdateUi();
+
+            var usbWatchThread = new Thread(delegate()
+            {
+                while (!_usbWatcherStop)
+                {
+                    if (_engine.IsRunning && (_engine.Mode == BridgeMode.PhoneScreenToPc || _engine.Mode == BridgeMode.PhoneMicAndScreenToPc))
+                    {
+                        var viewer = GetOrCreatePhoneViewer();
+                        if (!viewer.IsWifiConnected)
+                        {
+                            List<string> auth, unauth;
+                            UsbDeviceTools.ListUsbDevices(_engine.ScriptDirectory, out auth, out unauth);
+                            for (int i = 0; i < unauth.Count; i++)
+                            {
+                                string u = unauth[i];
+                                if (!_warnedUnauthUsb.Contains(u))
+                                {
+                                    _warnedUnauthUsb.Add(u);
+                                    _uiSync.Post(delegate
+                                    {
+                                        _notifyIcon.ShowBalloonTip(3000, "Telemovel ligado por USB", "Aceite o pedido de ligacao no ecra do telemovel.", ToolTipIcon.Info);
+                                    }, null);
+                                }
+                            }
+                            if (auth.Count == 0)
+                            {
+                                _dismissedUsbSerial = null;
+                            }
+                            else
+                            {
+                                string ser = auth[0];
+                                if (ser != _dismissedUsbSerial && viewer.ActiveUsbSerial != ser)
+                                {
+                                    _uiSync.Post(delegate
+                                    {
+                                        GetOrCreatePhoneViewer().AttachUsbDevice(ser);
+                                    }, null);
+                                }
+                            }
+                        }
+                        else { _dismissedUsbSerial = null; }
+                    }
+                    Thread.Sleep(1200);
+                }
+            });
+            usbWatchThread.IsBackground = true;
+            usbWatchThread.Start();
+
             _notifyIcon.ShowBalloonTip(2500, "SinalLivre PC pronto", "Endereco: " + _primaryIp + " | Clique no icone para opcoes.", ToolTipIcon.Info);
         }
 
@@ -2920,6 +3457,10 @@ namespace AudioBridgeWin
             if (_phoneViewer == null || _phoneViewer.IsDisposed)
             {
                 _phoneViewer = new PhoneScreenViewerForm(_engine.ScriptDirectory);
+                _phoneViewer.UserClosed += delegate(string closedSerial)
+                {
+                    if (!string.IsNullOrEmpty(closedSerial)) _dismissedUsbSerial = closedSerial;
+                };
                 IntPtr h = _phoneViewer.Handle;
             }
             return _phoneViewer;

@@ -2020,7 +2020,8 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
             return False
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-fflags", "nobuffer+flush_packets", "-flags", "low_delay",
+            "-probesize", "32", "-analyzeduration", "0",
             "-f", "h264", "-i", "pipe:0",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
         ]
@@ -2114,8 +2115,67 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
         close_ffmpeg()
 
 
+def find_scrcpy_bin():
+    candidates = [
+        shutil.which("scrcpy"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "scrcpy"),
+        "/usr/bin/scrcpy",
+        "/usr/local/bin/scrcpy",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def find_adb_bin():
+    scrcpy_bin = find_scrcpy_bin()
+    candidates = [
+        shutil.which("adb"),
+        os.path.join(os.path.dirname(scrcpy_bin), "adb") if scrcpy_bin else None,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "adb"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform-tools", "adb"),
+        os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
+        "/usr/lib/android-sdk/platform-tools/adb",
+        "/usr/bin/adb",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def list_usb_adb_devices():
+    adb = find_adb_bin()
+    if not adb:
+        return [], []
+    try:
+        res = subprocess.run(
+            [adb, "devices"],
+            capture_output=True,
+            text=True,
+            timeout=1.8,
+        )
+        authorized, unauthorized = [], []
+        for line in (res.stdout or "").splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            serial, state = parts[0], parts[1]
+            # Ignora ligações Wi-Fi ADB (ip:porta), foca apenas cabo USB / emulador directo
+            if ":" in serial and not serial.startswith("emulator-"):
+                continue
+            if state == "device":
+                authorized.append(serial)
+            elif state == "unauthorized":
+                unauthorized.append(serial)
+        return authorized, unauthorized
+    except Exception:
+        return [], []
+
+
 class PhoneScreenViewerWindow:
-    def __init__(self, on_log=None):
+    def __init__(self, on_log=None, on_user_close=None):
         import math
         import gi
         gi.require_version("Gtk", "3.0")
@@ -2129,10 +2189,14 @@ class PhoneScreenViewerWindow:
         self.GLib = GLib
         self._math = math
         self.on_log = on_log
+        self.on_user_close = on_user_close
 
         self._conn = None
         self._conn_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._usb_serial = None
+        self._usb_procs = []
+        self._usb_dev_size = (0, 0)
         self._pixbuf = None
         self._draw_rect = (0, 0, 1, 1)
         self._press_xy = None
@@ -2194,6 +2258,16 @@ class PhoneScreenViewerWindow:
 
         self._set_connection_badge(False)
 
+    def is_active_session(self):
+        return self._connected and not self._stop_event.is_set()
+
+    def is_wifi_connected(self):
+        with self._conn_lock:
+            return self._conn is not None and not self._stop_event.is_set()
+
+    def active_usb_serial(self):
+        return self._usb_serial if (self._connected and not self._stop_event.is_set()) else None
+
     def _set_connection_badge(self, connected):
         self._connected = bool(connected)
         if connected:
@@ -2208,12 +2282,34 @@ class PhoneScreenViewerWindow:
         self.win.present()
 
     def _on_delete(self, _w, _ev):
+        closed_usb = self._usb_serial
         self.close_stream()
+        if self.on_user_close is not None:
+            try:
+                self.on_user_close(closed_usb)
+            except Exception:
+                pass
         self.win.hide()
         return True
 
+    def _kill_usb_procs(self):
+        procs = list(self._usb_procs)
+        self._usb_procs = []
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
     def close_stream(self, notify_ui=True):
         self._stop_event.set()
+        self._usb_serial = None
+        self._kill_usb_procs()
         with self._conn_lock:
             if self._conn is not None:
                 try:
@@ -2270,7 +2366,30 @@ class PhoneScreenViewerWindow:
                 target_screen_w = max_screen_w
                 target_screen_h = int(round(target_screen_w / ratio))
 
+        try:
+            self.win.unmaximize()
+        except Exception:
+            pass
         self.win.resize(max(240, target_screen_w), max(240, target_screen_h + chrome_h))
+        self.win.queue_resize()
+
+    def _push_image_bytes(self, raw_bytes):
+        try:
+            loader = self.GdkPixbuf.PixbufLoader()
+            loader.write(raw_bytes)
+            loader.close()
+            pb = loader.get_pixbuf()
+            if pb is not None:
+                def _update():
+                    self._pixbuf = pb
+                    self._adapt_window_orientation(pb.get_width(), pb.get_height())
+                    self.canvas.queue_draw()
+                    return False
+                self.GLib.idle_add(_update)
+                return True
+        except Exception:
+            pass
+        return False
 
     def attach_connection(self, conn, addr):
         self.close_stream(notify_ui=False)
@@ -2289,20 +2408,7 @@ class PhoneScreenViewerWindow:
 
         def worker():
             def on_jpg(jpg):
-                try:
-                    loader = self.GdkPixbuf.PixbufLoader.new_with_type("jpeg")
-                    loader.write(jpg)
-                    loader.close()
-                    pb = loader.get_pixbuf()
-                    if pb is not None:
-                        def _update():
-                            self._pixbuf = pb
-                            self._adapt_window_orientation(pb.get_width(), pb.get_height())
-                            self.canvas.queue_draw()
-                            return False
-                        self.GLib.idle_add(_update)
-                except Exception:
-                    pass
+                self._push_image_bytes(jpg)
 
             def on_err(_msg):
                 def _off():
@@ -2315,16 +2421,252 @@ class PhoneScreenViewerWindow:
 
             decode_video_stream_to_jpegs(conn, self._stop_event, on_jpg, on_status=on_err)
             def _ended():
-                self._pixbuf = None
-                self._last_aspect_key = None
-                self._set_connection_badge(False)
-                self.canvas.queue_draw()
+                if self._usb_serial is None:
+                    self._pixbuf = None
+                    self._last_aspect_key = None
+                    self._set_connection_badge(False)
+                    self.canvas.queue_draw()
                 return False
             self.GLib.idle_add(_ended)
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def attach_usb_device(self, serial):
+        adb = find_adb_bin()
+        if not adb or not serial:
+            return
+        self.close_stream(notify_ui=False)
+        self._stop_event.clear()
+        self._usb_serial = serial
+        self.GLib.idle_add(self.show)
+        self.GLib.idle_add(self._set_connection_badge, True)
+        if self.on_log:
+            self.on_log(f"[USB] Telemóvel ligado por cabo — ecrã em directo sem precisar de clicar em Partilhar.")
+
+        def query_orientation():
+            try:
+                r = subprocess.run(
+                    [adb, "-s", serial, "shell", "dumpsys", "input"],
+                    capture_output=True, text=True, timeout=1.2
+                )
+                for ln in (r.stdout or "").splitlines():
+                    if "SurfaceOrientation" in ln:
+                        return ln.split(":")[-1].strip()
+            except Exception:
+                pass
+            return None
+
+        def query_wm_size():
+            try:
+                r = subprocess.run(
+                    [adb, "-s", serial, "shell", "wm", "size"],
+                    capture_output=True, text=True, timeout=1.5
+                )
+                for ln in reversed((r.stdout or "").splitlines()):
+                    if "x" in ln and ":" in ln:
+                        dim = ln.split(":")[-1].strip()
+                        parts = dim.split("x")
+                        if len(parts) == 2:
+                            return int(parts[0]), int(parts[1])
+            except Exception:
+                pass
+            return (0, 0)
+
+        def usb_worker():
+            dw, dh = query_wm_size()
+            if dw > 0 and dh > 0:
+                self._usb_dev_size = (dw, dh)
+
+            has_ff = shutil.which("ffmpeg") is not None
+            scrcpy_bin = find_scrcpy_bin()
+            use_screencap_only = not has_ff
+
+            while not self._stop_event.is_set() and self._usb_serial == serial:
+                if not use_screencap_only:
+                    cur_orient = query_orientation()
+                    frames_ok = [0]
+                    started_at = time.time()
+                    rot_stop = threading.Event()
+                    sr_proc = None
+                    ff_proc = None
+                    try:
+                        sr_proc = subprocess.Popen(
+                            [
+                                adb, "-s", serial, "exec-out",
+                                "screenrecord", "--output-format=h264", "--bit-rate", "4000000", "--time-limit", "180", "-"
+                            ],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            bufsize=0,
+                        )
+                        ff_proc = subprocess.Popen(
+                            [
+                                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                                "-fflags", "nobuffer+flush_packets", "-flags", "low_delay",
+                                "-probesize", "32", "-analyzeduration", "0",
+                                "-f", "h264", "-i", "pipe:0",
+                                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
+                            ],
+                            stdin=sr_proc.stdout,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            bufsize=0,
+                        )
+                        sr_proc.stdout.close()
+                        self._usb_procs = [sr_proc, ff_proc]
+
+                        def rot_watcher():
+                            last_o = cur_orient
+                            while not self._stop_event.is_set() and not rot_stop.is_set() and sr_proc.poll() is None:
+                                time.sleep(0.30)
+                                next_o = query_orientation()
+                                if next_o is not None and last_o is not None and next_o != last_o:
+                                    # Reinicia screenrecord imediatamente ao rodar
+                                    self._kill_usb_procs()
+                                    break
+                                if next_o is not None:
+                                    last_o = next_o
+
+                        rw = threading.Thread(target=rot_watcher, daemon=True)
+                        rw.start()
+
+                        data_buf = bytearray()
+                        out_fd = ff_proc.stdout.fileno()
+                        while not self._stop_event.is_set() and self._usb_serial == serial:
+                            chunk = os.read(out_fd, 65536)
+                            if not chunk:
+                                break
+                            data_buf.extend(chunk)
+                            while True:
+                                soi = data_buf.find(b"\xff\xd8")
+                                if soi < 0:
+                                    if len(data_buf) > 1048576:
+                                        del data_buf[:-2]
+                                    break
+                                if soi > 0:
+                                    del data_buf[:soi]
+                                eoi = data_buf.find(b"\xff\xd9", 2)
+                                if eoi < 0:
+                                    break
+                                jpg = bytes(data_buf[: eoi + 2])
+                                del data_buf[: eoi + 2]
+                                if self._push_image_bytes(jpg):
+                                    frames_ok[0] += 1
+                    except Exception:
+                        pass
+                    finally:
+                        rot_stop.set()
+                        self._kill_usb_procs()
+
+                    if self._stop_event.is_set() or self._usb_serial != serial:
+                        break
+
+                    # Verifica se o dispositivo ainda está ligado por USB
+                    auth, _ = list_usb_adb_devices()
+                    if serial not in auth:
+                        break
+
+                    # Se screenrecord não devolveu frames rapidamente, tenta scrcpy ou screencap
+                    if frames_ok[0] == 0 and (time.time() - started_at) < 4.0:
+                        if scrcpy_bin:
+                            try:
+                                def _hide_for_scrcpy():
+                                    self.win.hide()
+                                    return False
+                                self.GLib.idle_add(_hide_for_scrcpy)
+                                sp = subprocess.Popen(
+                                    [scrcpy_bin, "-s", serial, "--window-title", "SinalLivre — Telemóvel"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                )
+                                self._usb_procs = [sp]
+                                while not self._stop_event.is_set() and sp.poll() is None:
+                                    time.sleep(0.25)
+                                break
+                            except Exception:
+                                use_screencap_only = True
+                        else:
+                            use_screencap_only = True
+                else:
+                    # Fallback universal: screencap PNG contínuo via USB
+                    try:
+                        res = subprocess.run(
+                            [adb, "-s", serial, "exec-out", "screencap", "-p"],
+                            capture_output=True,
+                            timeout=3.0,
+                        )
+                        if res.returncode == 0 and len(res.stdout) > 64:
+                            self._push_image_bytes(res.stdout)
+                        else:
+                            auth, _ = list_usb_adb_devices()
+                            if serial not in auth:
+                                break
+                            time.sleep(0.25)
+                    except Exception:
+                        break
+                    time.sleep(0.03)
+
+            def _ended():
+                if self._usb_serial == serial:
+                    self._usb_serial = None
+                    self._pixbuf = None
+                    self._last_aspect_key = None
+                    self._set_connection_badge(False)
+                    self.canvas.queue_draw()
+                return False
+            self.GLib.idle_add(_ended)
+
+        threading.Thread(target=usb_worker, daemon=True).start()
+
+    def _send_adb_input(self, args):
+        serial = self._usb_serial
+        adb = find_adb_bin()
+        if not serial or not adb:
+            return
+        def _run():
+            try:
+                subprocess.run([adb, "-s", serial, "shell", "input"] + args, timeout=2.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _usb_coords(self, nx, ny):
+        pb = self._pixbuf
+        iw = pb.get_width() if pb is not None else 1080
+        ih = pb.get_height() if pb is not None else 1920
+        dw, dh = self._usb_dev_size
+        if dw > 0 and dh > 0:
+            short_s, long_s = min(dw, dh), max(dw, dh)
+            tw, th = (long_s, short_s) if iw > ih else (short_s, long_s)
+        else:
+            tw, th = iw, ih
+        return str(int(round(nx * max(1, tw)))), str(int(round(ny * max(1, th))))
+
     def _send_cmd(self, payload):
+        if self._usb_serial is not None:
+            cmd = payload.get("cmd")
+            if cmd == "tap":
+                px, py = self._usb_coords(payload.get("x", 0.5), payload.get("y", 0.5))
+                self._send_adb_input(["tap", px, py])
+            elif cmd == "swipe":
+                x1, y1 = self._usb_coords(payload.get("x1", 0.5), payload.get("y1", 0.5))
+                x2, y2 = self._usb_coords(payload.get("x2", 0.5), payload.get("y2", 0.5))
+                ms = str(int(payload.get("ms", 250)))
+                self._send_adb_input(["swipe", x1, y1, x2, y2, ms])
+            elif cmd == "nav":
+                act = payload.get("action")
+                if act == "back":
+                    self._send_adb_input(["keyevent", "4"])
+                elif act == "home":
+                    self._send_adb_input(["keyevent", "3"])
+            elif cmd == "backspace":
+                self._send_adb_input(["keyevent", "67"])
+            elif cmd == "text":
+                val = str(payload.get("value", ""))
+                if val:
+                    self._send_adb_input(["text", val.replace(" ", "%s")])
+            return
+
         line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         with self._conn_lock:
             conn = self._conn
@@ -3159,7 +3501,15 @@ def run_gtk_gui():
             return False
         GLib.idle_add(_ui)
 
-    phone_viewer_ref = [PhoneScreenViewerWindow(on_log=append_log)]
+    usb_stop_event = threading.Event()
+    dismissed_usb_serial = [None]
+    warned_unauth_serials = set()
+
+    def on_viewer_user_close(closed_serial):
+        if closed_serial:
+            dismissed_usb_serial[0] = closed_serial
+
+    phone_viewer_ref = [PhoneScreenViewerWindow(on_log=append_log, on_user_close=on_viewer_user_close)]
     tv_window_ref = [None]
 
     def get_or_create_phone_viewer():
@@ -3170,6 +3520,28 @@ def run_gtk_gui():
         viewer.attach_connection(conn, addr)
 
     engine = LinuxAudioBridgeEngine(on_log=append_log, on_phone_screen=on_phone_screen_cb)
+
+    def usb_watcher_loop():
+        while not usb_stop_event.is_set():
+            if engine.running and engine.mode in ("phone_screen", "mic_screen"):
+                viewer = get_or_create_phone_viewer()
+                if not viewer.is_wifi_connected():
+                    auth, unauth = list_usb_adb_devices()
+                    for ser in unauth:
+                        if ser not in warned_unauth_serials:
+                            warned_unauth_serials.add(ser)
+                            append_log("[USB] Telemóvel ligado por cabo: aceite a ligação no ecrã do telemóvel.")
+                    if not auth:
+                        dismissed_usb_serial[0] = None
+                    else:
+                        ser = auth[0]
+                        if ser != dismissed_usb_serial[0] and viewer.active_usb_serial() != ser:
+                            viewer.attach_usb_device(ser)
+                else:
+                    dismissed_usb_serial[0] = None
+            usb_stop_event.wait(1.2)
+
+    threading.Thread(target=usb_watcher_loop, daemon=True).start()
 
     def populate_sinks():
         sink_combo.remove_all()
@@ -3307,9 +3679,16 @@ def run_gtk_gui():
         tv_window_ref[0].show()
 
     def on_open_phone_screen(_widget=None):
-        get_or_create_phone_viewer().show()
+        dismissed_usb_serial[0] = None
+        viewer = get_or_create_phone_viewer()
+        viewer.show()
+        if not viewer.is_active_session():
+            auth, _ = list_usb_adb_devices()
+            if auth:
+                viewer.attach_usb_device(auth[0])
 
     def on_quit(_widget=None):
+        usb_stop_event.set()
         if phone_viewer_ref[0] is not None:
             phone_viewer_ref[0].close_stream()
         engine.stop()

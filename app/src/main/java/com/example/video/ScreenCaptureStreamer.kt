@@ -55,7 +55,8 @@ class ScreenCaptureStreamer(
         private const val TAG = "ScreenCaptureStreamer"
         private const val VIDEO_BITRATE_BPS = 2_200_000
         private const val VIDEO_FPS = 24
-        private const val KEYFRAME_INTERVAL_SEC = 2
+        private const val KEYFRAME_INTERVAL_SEC = 1
+        private const val REPEAT_FRAME_AFTER_US = 80_000L
         private const val JPEG_MIN_INTERVAL_MS = 55L
         private const val JPEG_QUALITY = 70
     }
@@ -209,24 +210,45 @@ class ScreenCaptureStreamer(
     private fun computeCaptureDimensions(): Triple<Int, Int, Int> {
         val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
-        val rawW: Int
-        val rawH: Int
+        var rawW: Int
+        var rawH: Int
         val densityDpi: Int
 
-        if (display != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val displayCtx = context.createDisplayContext(display)
-            val wm = displayCtx.getSystemService(WindowManager::class.java)
-            val bounds = wm.currentWindowMetrics.bounds
-            rawW = bounds.width().coerceAtLeast(320)
-            rawH = bounds.height().coerceAtLeast(320)
-            densityDpi = displayCtx.resources.displayMetrics.densityDpi
-        } else if (display != null) {
+        if (display != null) {
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
             display.getRealMetrics(metrics)
             rawW = metrics.widthPixels.coerceAtLeast(320)
             rawH = metrics.heightPixels.coerceAtLeast(320)
             densityDpi = metrics.densityDpi
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (rawW <= 320 || rawH <= 320)) {
+                val displayCtx = context.createDisplayContext(display)
+                val wm = displayCtx.getSystemService(WindowManager::class.java)
+                val bounds = wm.currentWindowMetrics.bounds
+                rawW = bounds.width().coerceAtLeast(320)
+                rawH = bounds.height().coerceAtLeast(320)
+            }
+
+            // Garante consistência com a rotação física do ecrã mesmo se métricas demorarem a propagar
+            val rot = display.rotation
+            val isRotLandscape = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
+            val longSide = maxOf(rawW, rawH)
+            val shortSide = minOf(rawW, rawH)
+            if (isRotLandscape && rawW < rawH) {
+                rawW = longSide
+                rawH = shortSide
+            } else if (!isRotLandscape && rawW > rawH && shortSide >= 320) {
+                // Em telemóveis (não tablets naturais em paisagem), se a rotação voltou a 0/180 mas métricas ainda estiverem horizontais
+                val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val maxMetrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(maxMetrics)
+                if (maxMetrics.heightPixels > maxMetrics.widthPixels) {
+                    rawW = maxMetrics.widthPixels.coerceAtLeast(320)
+                    rawH = maxMetrics.heightPixels.coerceAtLeast(320)
+                }
+            }
         } else {
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val metrics = DisplayMetrics()
@@ -270,16 +292,40 @@ class ScreenCaptureStreamer(
         }
     }
 
+    private fun requestSyncFrame(codec: MediaCodec) {
+        try {
+            val params = android.os.Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            codec.setParameters(params)
+        } catch (_: Exception) {}
+    }
+
     private fun createConfiguredH264Encoder(width: Int, height: Int): Pair<MediaCodec, Surface> {
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            val baseFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
                 setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
             }
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val lowLatencyFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE_BPS)
+                setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FPS)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_INTERVAL_SEC)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_AFTER_US)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
+            }
+            try {
+                encoder.configure(lowLatencyFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (_: Exception) {
+                encoder.reset()
+                encoder.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val surface = encoder.createInputSurface()
             encoder.start()
             return Pair(encoder, surface)
@@ -307,8 +353,23 @@ class ScreenCaptureStreamer(
         mediaCodec = codec
         inputSurface = surface
 
+        val displayDirty = AtomicBoolean(false)
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val displayThread = HandlerThread("SinalLivreDisplayWatch").apply { start() }
+        val displayListener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    displayDirty.set(true)
+                }
+            }
+        }
+        dm.registerDisplayListener(displayListener, Handler(displayThread.looper))
+
         return try {
             ensureOrUpdateVirtualDisplay(projection, width, height, densityDpi, surface)
+            requestSyncFrame(codec)
 
             val bufferInfo = MediaCodec.BufferInfo()
             var cachedConfig: ByteArray? = null
@@ -316,7 +377,7 @@ class ScreenCaptureStreamer(
 
             while (active.get() && currentCoroutineContext().isActive) {
                 val nowMs = System.currentTimeMillis()
-                if (nowMs - lastDimCheckMs >= 250L) {
+                if (displayDirty.compareAndSet(true, false) || nowMs - lastDimCheckMs >= 90L) {
                     lastDimCheckMs = nowMs
                     val (curW, curH, curDpi) = computeCaptureDimensions()
                     if (curW != width || curH != height) {
@@ -331,6 +392,7 @@ class ScreenCaptureStreamer(
                         // Informa o PC para reiniciar o pipe H.264 mantendo a mesma ligação TCP e VirtualDisplay
                         sendFrame(AudioConstants.VIDEO_MAGIC_RESET, byteArrayOf(0, 0, 0, 1))
                         ensureOrUpdateVirtualDisplay(projection, curW, curH, curDpi, next.second)
+                        requestSyncFrame(next.first)
 
                         val oldCodec = codec
                         val oldSurface = surface
@@ -356,7 +418,7 @@ class ScreenCaptureStreamer(
                     }
                 }
 
-                val outIndex = codec.dequeueOutputBuffer(bufferInfo, 25_000L)
+                val outIndex = codec.dequeueOutputBuffer(bufferInfo, 20_000L)
                 when {
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFormat = codec.outputFormat
@@ -402,6 +464,12 @@ class ScreenCaptureStreamer(
             Log.w(TAG, "Erro durante encoding H.264: ${e.message}")
             _framesSentCount.value > 0L
         } finally {
+            try {
+                dm.unregisterDisplayListener(displayListener)
+            } catch (_: Exception) {}
+            try {
+                displayThread.quitSafely()
+            } catch (_: Exception) {}
             releaseEncoderResources()
         }
     }
@@ -508,7 +576,7 @@ class ScreenCaptureStreamer(
             createAndBindReader(width, height, densityDpi)
 
             while (active.get() && currentCoroutineContext().isActive) {
-                kotlinx.coroutines.delay(220L)
+                kotlinx.coroutines.delay(90L)
                 val (curW, curH, curDpi) = computeCaptureDimensions()
                 if (curW != width || curH != height) {
                     Log.i(TAG, "Orientação alterada (JPEG): ${width}x${height} -> ${curW}x${curH}")
