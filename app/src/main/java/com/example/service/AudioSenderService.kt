@@ -31,12 +31,16 @@ import com.example.MainActivity
 import com.example.R
 import com.example.audio.AudioConstants
 import com.example.audio.AudioPcmUtils
+import com.example.audio.PhoneMediaMode
+import com.example.remote.SinalLivreAccessibilityService
 import com.example.utils.NetworkUtils
+import com.example.video.ScreenCaptureStreamer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -67,6 +71,9 @@ class AudioSenderService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
+    private var screenCaptureStreamer: ScreenCaptureStreamer? = null
+    private var isRemoteControlSessionEnabled: Boolean = false
+
     companion object {
         private const val TAG = "AudioSenderService"
         private const val NOTIFICATION_ID = 1001
@@ -81,6 +88,12 @@ class AudioSenderService : Service() {
         private val _packetsSentCount = MutableStateFlow(0L)
         val packetsSentCount: StateFlow<Long> = _packetsSentCount.asStateFlow()
 
+        private val _videoFramesSentCount = MutableStateFlow(0L)
+        val videoFramesSentCount: StateFlow<Long> = _videoFramesSentCount.asStateFlow()
+
+        private val _remoteControlActive = MutableStateFlow(false)
+        val remoteControlActive: StateFlow<Boolean> = _remoteControlActive.asStateFlow()
+
         private val _errorMessage = MutableStateFlow<String?>(null)
         val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
@@ -89,6 +102,9 @@ class AudioSenderService : Service() {
 
         private val _audioSourceType = MutableStateFlow(AudioSourceType.SYSTEM_AUDIO)
         val audioSourceType: StateFlow<AudioSourceType> = _audioSourceType.asStateFlow()
+
+        private val _phoneMediaMode = MutableStateFlow(PhoneMediaMode.AUDIO)
+        val phoneMediaMode: StateFlow<PhoneMediaMode> = _phoneMediaMode.asStateFlow()
 
         private val _isMuted = MutableStateFlow(false)
         val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
@@ -101,6 +117,10 @@ class AudioSenderService : Service() {
             _audioSourceType.value = type
         }
 
+        fun setPhoneMediaMode(mode: PhoneMediaMode) {
+            _phoneMediaMode.value = mode
+        }
+
         fun setMuted(muted: Boolean) {
             _isMuted.value = muted
         }
@@ -111,6 +131,24 @@ class AudioSenderService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        val streamer = ScreenCaptureStreamer(
+            context = this,
+            onRemoteCommand = { cmd ->
+                if (isRemoteControlSessionEnabled) {
+                    val a11y = SinalLivreAccessibilityService.instance
+                    if (a11y != null) {
+                        a11y.dispatchCommand(cmd)
+                    }
+                }
+            },
+            onStreamError = { msg ->
+                _errorMessage.value = msg
+            }
+        )
+        screenCaptureStreamer = streamer
+        serviceScope.launch {
+            streamer.framesSentCount.collect { _videoFramesSentCount.value = it }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -136,11 +174,20 @@ class AudioSenderService : Service() {
                 }
             }
 
+            val mediaModeName = intent.getStringExtra(AudioConstants.EXTRA_PHONE_MEDIA_MODE)
+            if (mediaModeName != null) {
+                runCatching { PhoneMediaMode.valueOf(mediaModeName) }.getOrNull()?.let {
+                    _phoneMediaMode.value = it
+                }
+            }
+
             val resultCode = intent.getIntExtra(AudioConstants.EXTRA_RESULT_CODE, -1)
             @Suppress("DEPRECATION")
             val resultData = intent.getParcelableExtra<Intent>(AudioConstants.EXTRA_RESULT_DATA)
             val targetIp = intent.getStringExtra(AudioConstants.EXTRA_TARGET_IP)?.trim() ?: ""
             val targetPort = intent.getIntExtra(AudioConstants.EXTRA_TARGET_PORT, AudioConstants.DEFAULT_PORT)
+            val videoPort = intent.getIntExtra(AudioConstants.EXTRA_VIDEO_PORT, AudioConstants.DEFAULT_VIDEO_PORT)
+            val remoteEnabled = intent.getBooleanExtra(AudioConstants.EXTRA_REMOTE_CONTROL_ENABLED, false)
 
             if (targetIp.isBlank()) {
                 _errorMessage.value = "Endereço IP inválido."
@@ -148,43 +195,63 @@ class AudioSenderService : Service() {
                 return START_NOT_STICKY
             }
 
+            isRemoteControlSessionEnabled = remoteEnabled && _phoneMediaMode.value != PhoneMediaMode.AUDIO
+            _remoteControlActive.value = isRemoteControlSessionEnabled && SinalLivreAccessibilityService.instance != null
             _isMuted.value = false
-            startForegroundServiceNotification(_audioSourceType.value)
-            startAudioCaptureAndStream(resultCode, resultData, targetIp, targetPort, _audioSourceType.value)
+            startForegroundServiceNotification(_audioSourceType.value, _phoneMediaMode.value)
+            startCaptureAndStream(
+                resultCode = resultCode,
+                resultData = resultData,
+                targetIp = targetIp,
+                targetPort = targetPort,
+                videoPort = videoPort,
+                sourceType = _audioSourceType.value,
+                mediaMode = _phoneMediaMode.value
+            )
         }
 
         return START_STICKY
     }
 
-    private fun startForegroundServiceNotification(sourceType: AudioSourceType) {
-        val notification = createNotification(buildStatusText(sourceType, _isMuted.value))
+    private fun startForegroundServiceNotification(sourceType: AudioSourceType, mediaMode: PhoneMediaMode) {
+        val notification = createNotification(buildStatusText(sourceType, mediaMode, _isMuted.value))
+        val needsProjection = sourceType == AudioSourceType.SYSTEM_AUDIO || mediaMode != PhoneMediaMode.AUDIO
+        val needsMic = mediaMode != PhoneMediaMode.VIDEO && sourceType == AudioSourceType.MICROPHONE
 
-        if (sourceType == AudioSourceType.MICROPHONE) {
-            // No Android 11+ (API 30+), declara explicitamente o tipo microfone; no Android 10 usa notificação padrão
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val fgType = when {
+                needsProjection && needsMic ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                needsProjection -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIFICATION_ID, notification, fgType)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgType = if (needsProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0
+            if (fgType != 0) {
+                startForeground(NOTIFICATION_ID, notification, fgType)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } else {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
-    private fun buildStatusText(sourceType: AudioSourceType, muted: Boolean): String {
+    private fun buildStatusText(
+        sourceType: AudioSourceType,
+        mediaMode: PhoneMediaMode,
+        muted: Boolean
+    ): String {
+        val remoteSuffix = if (isRemoteControlSessionEnabled && SinalLivreAccessibilityService.instance != null) {
+            " • Controlo remoto"
+        } else {
+            ""
+        }
         return when {
+            mediaMode == PhoneMediaMode.VIDEO -> "Partilha de ecrã activa$remoteSuffix"
+            mediaMode == PhoneMediaMode.AUDIO_VIDEO && muted -> "Ecrã activo (áudio silenciado)$remoteSuffix"
+            mediaMode == PhoneMediaMode.AUDIO_VIDEO -> "Partilha de ecrã e áudio activa$remoteSuffix"
             muted -> "Emissão silenciada"
             sourceType == AudioSourceType.MICROPHONE -> "Microfone em directo"
             else -> "Transmissão de áudio activa"
@@ -195,7 +262,7 @@ class AudioSenderService : Service() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(
             NOTIFICATION_ID,
-            createNotification(buildStatusText(_audioSourceType.value, _isMuted.value))
+            createNotification(buildStatusText(_audioSourceType.value, _phoneMediaMode.value, _isMuted.value))
         )
     }
 
@@ -279,39 +346,45 @@ class AudioSenderService : Service() {
             Pair(AudioFormat.CHANNEL_IN_MONO, true),
             Pair(AudioFormat.CHANNEL_IN_STEREO, false)
         )
+        val audioSources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
 
-        for ((channelMask, isMono) in configs) {
-            try {
-                val minBuffer = AudioRecord.getMinBufferSize(
-                    AudioConstants.SAMPLE_RATE,
-                    channelMask,
-                    AudioConstants.AUDIO_FORMAT
-                )
-                if (minBuffer <= 0) continue
-
-                // Buffer dimensionado para múltiplos de pacotes de 20ms, evitando falhas e jitter na captura
-                val frameBytes = if (isMono) AudioConstants.PAYLOAD_SIZE_BYTES / 2 else AudioConstants.PAYLOAD_SIZE_BYTES
-                val bufferSize = maxOf(minBuffer * 2, frameBytes * 6)
-
-                val record = AudioRecord.Builder()
-                    .setAudioSource(MediaRecorder.AudioSource.MIC)
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioConstants.AUDIO_FORMAT)
-                            .setSampleRate(AudioConstants.SAMPLE_RATE)
-                            .setChannelMask(channelMask)
-                            .build()
+        for (audioSrc in audioSources) {
+            for ((channelMask, isMono) in configs) {
+                try {
+                    val minBuffer = AudioRecord.getMinBufferSize(
+                        AudioConstants.SAMPLE_RATE,
+                        channelMask,
+                        AudioConstants.AUDIO_FORMAT
                     )
-                    .setBufferSizeInBytes(bufferSize)
-                    .build()
+                    if (minBuffer <= 0) continue
 
-                if (record.state == AudioRecord.STATE_INITIALIZED) {
-                    Log.d(TAG, "AudioRecord do microfone inicializado (isMono=$isMono, buffer=$bufferSize bytes)")
-                    return Pair(record, isMono)
+                    // Buffer reduzido (3 pacotes = 60ms) para minimizar latência de captura no microfone
+                    val frameBytes = if (isMono) AudioConstants.PAYLOAD_SIZE_BYTES / 2 else AudioConstants.PAYLOAD_SIZE_BYTES
+                    val bufferSize = maxOf(minBuffer, frameBytes * 3)
+
+                    val record = AudioRecord.Builder()
+                        .setAudioSource(audioSrc)
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioConstants.AUDIO_FORMAT)
+                                .setSampleRate(AudioConstants.SAMPLE_RATE)
+                                .setChannelMask(channelMask)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(bufferSize)
+                        .build()
+
+                    if (record.state == AudioRecord.STATE_INITIALIZED) {
+                        Log.d(TAG, "AudioRecord do microfone inicializado (src=$audioSrc, isMono=$isMono, buffer=$bufferSize bytes)")
+                        return Pair(record, isMono)
+                    }
+                    record.release()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Falha ao inicializar AudioRecord (src=$audioSrc, isMono=$isMono): ${e.message}")
                 }
-                record.release()
-            } catch (e: Exception) {
-                Log.w(TAG, "Falha ao inicializar AudioRecord (isMono=$isMono): ${e.message}")
             }
         }
 
@@ -319,19 +392,79 @@ class AudioSenderService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAudioCaptureAndStream(
+    private fun startCaptureAndStream(
         resultCode: Int,
         resultData: Intent?,
         targetIp: String,
         targetPort: Int,
-        sourceType: AudioSourceType
+        videoPort: Int,
+        sourceType: AudioSourceType,
+        mediaMode: PhoneMediaMode
     ) {
         captureJob?.cancel()
         _errorMessage.value = null
         _packetsSentCount.value = 0L
+        _videoFramesSentCount.value = 0L
 
         captureJob = serviceScope.launch {
             try {
+                val targetIps = NetworkUtils.parseIpList(targetIp)
+                if (targetIps.isEmpty()) {
+                    _errorMessage.value = "Endereço IP inválido."
+                    stopSelf()
+                    return@launch
+                }
+
+                val needsProjection = mediaMode != PhoneMediaMode.AUDIO || sourceType == AudioSourceType.SYSTEM_AUDIO
+                val projection: MediaProjection? = if (needsProjection) {
+                    if (resultData == null || resultCode != -1) {
+                        _errorMessage.value = "Permissão de captura de ecrã/áudio necessária."
+                        stopSelf()
+                        return@launch
+                    }
+                    val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    val obtained = projectionManager.getMediaProjection(resultCode, resultData)
+                    if (obtained == null) {
+                        _errorMessage.value = "Falha ao obter MediaProjection."
+                        stopSelf()
+                        return@launch
+                    }
+                    mediaProjection = obtained
+                    val callback = object : MediaProjection.Callback() {
+                        override fun onStop() {
+                            stopTransmission()
+                            stopSelf()
+                        }
+                    }
+                    projectionCallback = callback
+                    obtained.registerCallback(callback, Handler(Looper.getMainLooper()))
+                    obtained
+                } else {
+                    null
+                }
+
+                acquireLocks()
+
+                if (mediaMode != PhoneMediaMode.AUDIO && projection != null) {
+                    val primaryVideoIp = targetIps.firstOrNull { !it.endsWith(".255") && it != "255.255.255.255" }
+                        ?: targetIps.first()
+                    screenCaptureStreamer?.start(
+                        mediaProjection = projection,
+                        targetIp = primaryVideoIp,
+                        videoPort = videoPort
+                    )
+                }
+
+                if (mediaMode == PhoneMediaMode.VIDEO) {
+                    _isTransmitting.value = true
+                    AudioBridgeTileService.requestTileRefresh(this@AudioSenderService)
+                    while (_isTransmitting.value) {
+                        _remoteControlActive.value = isRemoteControlSessionEnabled && SinalLivreAccessibilityService.instance != null
+                        delay(250L)
+                    }
+                    return@launch
+                }
+
                 var isMonoCapture = false
                 val record: AudioRecord?
 
@@ -348,31 +481,7 @@ class AudioSenderService : Service() {
                         return@launch
                     }
                 } else {
-                    if (resultData == null || resultCode != -1) {
-                        _errorMessage.value = "Permissão de captura de áudio do sistema necessária."
-                        stopSelf()
-                        return@launch
-                    }
-
-                    val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    val projection = projectionManager.getMediaProjection(resultCode, resultData)
-                    mediaProjection = projection
-
-                    if (projection == null) {
-                        _errorMessage.value = "Falha ao obter MediaProjection."
-                        stopSelf()
-                        return@launch
-                    }
-
-                    val callback = object : MediaProjection.Callback() {
-                        override fun onStop() {
-                            stopTransmission()
-                        }
-                    }
-                    projectionCallback = callback
-                    projection.registerCallback(callback, Handler(Looper.getMainLooper()))
-
-                    val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+                    val config = AudioPlaybackCaptureConfiguration.Builder(projection!!)
                         .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                         .addMatchingUsage(AudioAttributes.USAGE_GAME)
                         .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
@@ -397,14 +506,6 @@ class AudioSenderService : Service() {
                     return@launch
                 }
 
-                val targetIps = NetworkUtils.parseIpList(targetIp)
-                if (targetIps.isEmpty()) {
-                    _errorMessage.value = "Endereço IP inválido."
-                    stopSelf()
-                    return@launch
-                }
-
-                acquireLocks()
                 val socket = NetworkUtils.createBoundSenderDatagramSocket(this@AudioSenderService, targetIps)
                 datagramSocket = socket
                 val targetAddresses = targetIps.map { InetAddress.getByName(it) }
@@ -532,6 +633,12 @@ class AudioSenderService : Service() {
     @Synchronized
     private fun cleanupResources() {
         try {
+            screenCaptureStreamer?.stop()
+        } catch (e: Exception) {
+            Log.e(TAG, "Erro ao parar ScreenCaptureStreamer", e)
+        }
+
+        try {
             audioRecord?.let {
                 if (it.state == AudioRecord.STATE_INITIALIZED && it.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     it.stop()
@@ -559,6 +666,8 @@ class AudioSenderService : Service() {
         }
         datagramSocket = null
 
+        isRemoteControlSessionEnabled = false
+        _remoteControlActive.value = false
         _isTransmitting.value = false
         _isMuted.value = false
         _audioPeakLevel.value = 0f
@@ -661,6 +770,8 @@ class AudioSenderService : Service() {
 
     override fun onDestroy() {
         stopTransmission()
+        screenCaptureStreamer?.destroy()
+        screenCaptureStreamer = null
         serviceScope.cancel()
         super.onDestroy()
     }

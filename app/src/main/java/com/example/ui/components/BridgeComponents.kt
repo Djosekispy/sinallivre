@@ -464,3 +464,54 @@ fun StatusPill(
         }
     }
 }
+
+/**
+ * Barra compacta de visualização do nível de sinal de áudio em tempo real (8 bandas animadas).
+ */
+@Composable
+fun AudioSignalMeter(
+    peakLevel: Float,
+    isActive: Boolean,
+    isMuted: Boolean,
+    activeColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val barWeights = remember { listOf(0.42f, 0.70f, 0.95f, 0.85f, 1.0f, 0.78f, 0.60f, 0.38f) }
+    val clamped = if (isActive && !isMuted) peakLevel.coerceIn(0f, 1f) else 0f
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier.height(22.dp)
+    ) {
+        barWeights.forEachIndexed { index, weight ->
+            val targetFraction = if (!isActive || isMuted) {
+                0.18f
+            } else {
+                val boost = kotlin.math.sqrt(clamped.toDouble()).toFloat()
+                (0.20f + boost * weight * 0.80f).coerceIn(0.18f, 1f)
+            }
+            val animatedFraction by androidx.compose.animation.core.animateFloatAsState(
+                targetValue = targetFraction,
+                animationSpec = tween(durationMillis = 90 + index * 10),
+                label = "meterBar$index"
+            )
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height((22f * animatedFraction).dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (isMuted) {
+                            MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                        } else if (isActive && clamped > 0.002f) {
+                            activeColor
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        }
+                    )
+            )
+        }
+    }
+}
+

@@ -3,7 +3,7 @@ package com.example.audio
 import android.media.AudioFormat
 
 /**
- * Constantes globais para a configuração de áudio e pacotes UDP/TCP do AudioBridge.
+ * Constantes globais para a configuração de áudio, vídeo e controlo remoto do SinalLivre.
  */
 object AudioConstants {
     const val SAMPLE_RATE = 44100
@@ -20,6 +20,7 @@ object AudioConstants {
 
     const val DEFAULT_PORT = 5000
     const val DEFAULT_VIDEO_PORT = 5002
+    const val DEFAULT_PC_MIC_PORT = 5004
     const val DISCOVERY_BEACON_PORT = 5001
 
     const val VIDEO_MAGIC_H264 = 0x41424834 // "ABH4"
@@ -45,11 +46,19 @@ object AudioConstants {
     const val EXTRA_AUDIO_SOURCE = "extra_audio_source"
     const val EXTRA_PC_IP = "extra_pc_ip"
     const val EXTRA_PC_MEDIA_MODE = "extra_pc_media_mode"
+    const val EXTRA_PHONE_MEDIA_MODE = "extra_phone_media_mode"
+    const val EXTRA_REMOTE_CONTROL_ENABLED = "extra_remote_control_enabled"
     const val EXTRA_VIDEO_PORT = "extra_video_port"
     const val EXTRA_TILE_AUTO_START = "extra_tile_auto_start"
 }
 
 enum class PcMediaMode {
+    AUDIO,
+    AUDIO_VIDEO,
+    VIDEO
+}
+
+enum class PhoneMediaMode {
     AUDIO,
     AUDIO_VIDEO,
     VIDEO

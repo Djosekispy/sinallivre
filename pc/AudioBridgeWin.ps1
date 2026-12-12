@@ -16,11 +16,15 @@ param(
     [string]$Connect = "",
     [int]$Port = 5000,
     [int]$VideoPort = 5002,
+    [int]$MicPort = 5004,
     [ValidateSet("audio", "audio_video", "video")]
     [string]$Content = "audio",
     [string]$Name = $env:COMPUTERNAME,
+    [string]$Pin = "",
     [switch]$NoTray,
-    [switch]$MicMode
+    [switch]$MicMode,
+    [switch]$TvMode,
+    [switch]$ReceiveScreen
 )
 
 $ErrorActionPreference = "Stop"
@@ -155,6 +159,9 @@ namespace AudioBridgeWin
         [DllImport("winmm.dll")]
         public static extern uint waveOutClose(IntPtr hwo);
 
+        [DllImport("winmm.dll")]
+        public static extern uint waveOutSetVolume(IntPtr hwo, uint dwVolume);
+
         public static List<KeyValuePair<int, string>> GetOutputDevices()
         {
             var list = new List<KeyValuePair<int, string>>();
@@ -173,9 +180,44 @@ namespace AudioBridgeWin
         }
     }
 
+    internal static class WinMmAudioIn
+    {
+        public const int WAVE_MAPPER = -1;
+        public const uint CALLBACK_EVENT = 0x00050000;
+        public const uint WHDR_DONE = 0x00000001;
+        public const uint WHDR_PREPARED = 0x00000002;
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInGetNumDevs();
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInOpen(out IntPtr phwi, int uDeviceID, ref WinMmAudioOut.WAVEFORMATEX pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInPrepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInUnprepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInAddBuffer(IntPtr hwi, IntPtr pwh, uint cbwh);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInStart(IntPtr hwi);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInStop(IntPtr hwi);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInReset(IntPtr hwi);
+
+        [DllImport("winmm.dll")]
+        public static extern uint waveInClose(IntPtr hwi);
+    }
+
     internal sealed class WaveOutPlayer : IDisposable
     {
-        private const int BufferCount = 10;
+        private const int BufferCount = 6;
         private IntPtr _hWaveOut = IntPtr.Zero;
         private readonly IntPtr[] _hdrPtrs = new IntPtr[BufferCount];
         private readonly IntPtr[] _dataPtrs = new IntPtr[BufferCount];
@@ -202,6 +244,8 @@ namespace AudioBridgeWin
             {
                 throw new InvalidOperationException("Falha ao abrir dispositivo de saida (codigo " + res + ").");
             }
+
+            try { WinMmAudioOut.waveOutSetVolume(_hWaveOut, 0xFFFFFFFFu); } catch { }
 
             for (int i = 0; i < BufferCount; i++)
             {
@@ -405,8 +449,11 @@ namespace AudioBridgeWin
         private volatile bool _running = false;
         private ClientManager _manager = new ClientManager();
         private ClientManager _videoManager = new ClientManager();
+        private ClientManager _pcMicManager = new ClientManager();
         private TcpListener _listener;
         private TcpListener _videoListener;
+        private TcpListener _pcMicListener;
+        private TcpListener _phoneScreenListener;
         private Process _ffmpegProcess;
         private UdpClient _micUdp;
         private readonly List<Thread> _workerThreads = new List<Thread>();
@@ -419,11 +466,14 @@ namespace AudioBridgeWin
         public string ConnectTargets = ""; // IPs separados por virgula (Push) ou vazio (Servidor)
         public int Port = 5000;
         public int VideoPort = 5002;
+        public int MicPort = 5004;
         public string PcName = Environment.MachineName;
+        public string RoomPin = "";
         public string ScriptDirectory = "";
         public int OutputDeviceId = WinMmAudioOut.WAVE_MAPPER;
 
         public event Action StateChanged;
+        public event Action<TcpClient, string> PhoneScreenConnected;
 
         public bool IsRunning { get { return _running; } }
         public int ConnectedClients { get { return Math.Max(_manager.ClientCount, _videoManager.ClientCount); } }
@@ -487,6 +537,7 @@ namespace AudioBridgeWin
                 _running = true;
                 _manager = new ClientManager();
                 _videoManager = new ClientManager();
+                _pcMicManager = new ClientManager();
                 lock (_videoHeaderLock)
                 {
                     _latestSps = null;
@@ -525,14 +576,17 @@ namespace AudioBridgeWin
 
                     if (pushTargets.Count == 0)
                     {
-                        string beacon = "AUDIOBRIDGE_PC|" + PcName + "|" + Port + "|" + GetBeaconMediaTag() + "|" + VideoPort;
+                        StartWorker(delegate() { RunPcMicTcpServer(MicPort, _pcMicManager); }, ApartmentState.MTA);
+                        string pinFlag = string.IsNullOrWhiteSpace(RoomPin) ? "0" : "1";
+                        string beacon = "AUDIOBRIDGE_PC|" + PcName + "|" + Port + "|" + GetBeaconMediaTag() + "|" + VideoPort + "|" + MicPort + "|" + pinFlag;
                         StartWorker(delegate() { RunBeaconLoop(beacon); }, ApartmentState.MTA);
                     }
                 }
                 else
                 {
                     StartWorker(delegate() { RunPhoneMicReceiver(Port, OutputDeviceId); }, ApartmentState.MTA);
-                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunPhoneScreenServer(VideoPort); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + VideoPort); }, ApartmentState.MTA);
                 }
             }
             NotifyState();
@@ -546,6 +600,8 @@ namespace AudioBridgeWin
                 _running = false;
                 if (_listener != null) { try { _listener.Stop(); } catch { } _listener = null; }
                 if (_videoListener != null) { try { _videoListener.Stop(); } catch { } _videoListener = null; }
+                if (_pcMicListener != null) { try { _pcMicListener.Stop(); } catch { } _pcMicListener = null; }
+                if (_phoneScreenListener != null) { try { _phoneScreenListener.Stop(); } catch { } _phoneScreenListener = null; }
                 if (_micUdp != null) { try { _micUdp.Close(); } catch { } _micUdp = null; }
                 if (_ffmpegProcess != null)
                 {
@@ -611,17 +667,51 @@ namespace AudioBridgeWin
             }
         }
 
+        private bool VerifyPinHandshake(NetworkStream stream)
+        {
+            string pin = (RoomPin ?? "").Trim();
+            if (pin.Length == 0) return true;
+            try
+            {
+                stream.ReadTimeout = 900;
+                byte[] buf = new byte[64];
+                int len = 0;
+                while (len < buf.Length)
+                {
+                    int b = stream.ReadByte();
+                    if (b == -1 || b == (int)'\n') break;
+                    if (b != (int)'\r') buf[len++] = (byte)b;
+                }
+                string line = Encoding.UTF8.GetString(buf, 0, len).Trim();
+                if (line == ("PIN:" + pin)) return true;
+            }
+            catch { }
+            try
+            {
+                byte[] err = Encoding.UTF8.GetBytes("ERR:PIN\n");
+                stream.Write(err, 0, err.Length);
+            }
+            catch { }
+            return false;
+        }
+
         private void HandleConnectedClient(TcpClient client, ClientManager manager)
         {
             string remote = "Telemovel";
             try { remote = client.Client.RemoteEndPoint.ToString(); } catch { }
-            Console.WriteLine("[+] Telemovel ligado: " + remote);
-            Queue<byte[]> queue = manager.AddClient();
-            NotifyState();
+            Queue<byte[]> queue = null;
             try
             {
                 client.NoDelay = true;
                 NetworkStream stream = client.GetStream();
+                if (!VerifyPinHandshake(stream))
+                {
+                    try { client.Close(); } catch { }
+                    return;
+                }
+                Console.WriteLine("[+] Cliente ligado (audio): " + remote);
+                queue = manager.AddClient();
+                NotifyState();
                 stream.WriteTimeout = 3000;
                 while (_running && client.Connected)
                 {
@@ -637,10 +727,13 @@ namespace AudioBridgeWin
             catch { }
             finally
             {
-                manager.RemoveClient(queue);
+                if (queue != null) manager.RemoveClient(queue);
                 try { client.Close(); } catch { }
-                Console.WriteLine("[-] Telemovel desligado: " + remote);
-                NotifyState();
+                if (queue != null)
+                {
+                    Console.WriteLine("[-] Cliente desligado (audio): " + remote);
+                    NotifyState();
+                }
             }
         }
 
@@ -714,28 +807,35 @@ namespace AudioBridgeWin
         {
             string remote = "Telemovel";
             try { remote = client.Client.RemoteEndPoint.ToString(); } catch { }
-            Console.WriteLine("[+] Telemovel ligado (video): " + remote);
-            Queue<byte[]> queue = videoManager.AddClient();
-
-            byte[] spsCopy = null;
-            byte[] ppsCopy = null;
-            lock (_videoHeaderLock)
-            {
-                spsCopy = _latestSps;
-                ppsCopy = _latestPps;
-            }
-            lock (queue)
-            {
-                if (spsCopy != null) queue.Enqueue(BuildVideoFramePacket("ABH4", spsCopy));
-                if (ppsCopy != null) queue.Enqueue(BuildVideoFramePacket("ABH4", ppsCopy));
-            }
-            NotifyState();
-
+            Queue<byte[]> queue = null;
             try
             {
                 client.NoDelay = true;
                 client.SendBufferSize = 262144;
                 NetworkStream stream = client.GetStream();
+                if (!VerifyPinHandshake(stream))
+                {
+                    try { client.Close(); } catch { }
+                    return;
+                }
+
+                Console.WriteLine("[+] Cliente ligado (video): " + remote);
+                queue = videoManager.AddClient();
+
+                byte[] spsCopy = null;
+                byte[] ppsCopy = null;
+                lock (_videoHeaderLock)
+                {
+                    spsCopy = _latestSps;
+                    ppsCopy = _latestPps;
+                }
+                lock (queue)
+                {
+                    if (spsCopy != null) queue.Enqueue(BuildVideoFramePacket("ABH4", spsCopy));
+                    if (ppsCopy != null) queue.Enqueue(BuildVideoFramePacket("ABH4", ppsCopy));
+                }
+                NotifyState();
+
                 stream.WriteTimeout = 3000;
                 while (_running && client.Connected)
                 {
@@ -751,10 +851,13 @@ namespace AudioBridgeWin
             catch { }
             finally
             {
-                videoManager.RemoveClient(queue);
+                if (queue != null) videoManager.RemoveClient(queue);
                 try { client.Close(); } catch { }
-                Console.WriteLine("[-] Telemovel desligado (video): " + remote);
-                NotifyState();
+                if (queue != null)
+                {
+                    Console.WriteLine("[-] Cliente desligado (video): " + remote);
+                    NotifyState();
+                }
             }
         }
 
@@ -1034,19 +1137,29 @@ namespace AudioBridgeWin
             {
                 player = new WaveOutPlayer(outputDeviceId);
                 _micUdp = new UdpClient(port);
-                _micUdp.Client.ReceiveTimeout = 1000;
-                _micUdp.Client.ReceiveBufferSize = 512 * 1024;
-                Console.WriteLine("[OK] Microfone sem fios a escutar UDP na porta " + port);
+                _micUdp.Client.ReceiveTimeout = 250;
+                _micUdp.Client.ReceiveBufferSize = 16384;
+                Console.WriteLine("[OK] Microfone/Audio do telemovel a escutar UDP na porta " + port);
 
                 IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+                var batch = new List<byte[]>(16);
                 while (_running)
                 {
                     try
                     {
-                        byte[] packet = _micUdp.Receive(ref remote);
-                        // Pacotes do AudioBridge Emissor tem cabecalho de 8 bytes (seq + timestamp)
-                        if (packet != null && packet.Length > 8)
+                        byte[] first = _micUdp.Receive(ref remote);
+                        batch.Clear();
+                        if (first != null && first.Length > 8) batch.Add(first);
+                        while (_micUdp.Available > 0 && batch.Count < 32)
                         {
+                            byte[] extra = _micUdp.Receive(ref remote);
+                            if (extra != null && extra.Length > 8) batch.Add(extra);
+                        }
+                        // Descarta backlog acumulado para manter latencia baixa (<= 40ms)
+                        int startIdx = (batch.Count > 2) ? (batch.Count - 2) : 0;
+                        for (int i = startIdx; i < batch.Count; i++)
+                        {
+                            byte[] packet = batch[i];
                             int pcmLen = packet.Length - 8;
                             int alignedLen = pcmLen - (pcmLen % 4);
                             if (alignedLen > 0)
@@ -1069,6 +1182,200 @@ namespace AudioBridgeWin
             {
                 if (_micUdp != null) { try { _micUdp.Close(); } catch { } _micUdp = null; }
                 if (player != null) { try { player.Dispose(); } catch { } }
+            }
+        }
+
+        private void RunPhoneScreenServer(int videoPort)
+        {
+            try
+            {
+                _phoneScreenListener = new TcpListener(IPAddress.Any, videoPort);
+                _phoneScreenListener.Start();
+                Console.WriteLine("[OK] Receptor de ecra do telemovel activo na porta " + videoPort);
+                while (_running)
+                {
+                    if (!_phoneScreenListener.Pending())
+                    {
+                        Thread.Sleep(40);
+                        continue;
+                    }
+                    TcpClient client = _phoneScreenListener.AcceptTcpClient();
+                    string remote = "Telemovel";
+                    try { remote = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString(); } catch { }
+                    var handler = PhoneScreenConnected;
+                    if (handler != null)
+                    {
+                        handler(client, remote);
+                    }
+                    else
+                    {
+                        try { client.Close(); } catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (_running) Console.WriteLine("[!] Erro TCP receptor ecra: " + ex.Message);
+            }
+        }
+
+        private void RunPcMicTcpServer(int micPort, ClientManager micManager)
+        {
+            Thread capThread = null;
+            object capLock = new object();
+            bool capActive = false;
+
+            Action ensureMicCapture = delegate()
+            {
+                lock (capLock)
+                {
+                    if (capActive) return;
+                    capActive = true;
+                    capThread = new Thread(delegate()
+                    {
+                        RunWinMmMicCapture(micManager, delegate() { return _running && micManager.ClientCount > 0; });
+                        lock (capLock) { capActive = false; }
+                    });
+                    capThread.IsBackground = true;
+                    capThread.Start();
+                }
+            };
+
+            try
+            {
+                _pcMicListener = new TcpListener(IPAddress.Any, micPort);
+                _pcMicListener.Start();
+                while (_running)
+                {
+                    if (!_pcMicListener.Pending())
+                    {
+                        Thread.Sleep(50);
+                        continue;
+                    }
+                    TcpClient client = _pcMicListener.AcceptTcpClient();
+                    StartWorker(delegate()
+                    {
+                        Queue<byte[]> q = null;
+                        try
+                        {
+                            client.NoDelay = true;
+                            NetworkStream stream = client.GetStream();
+                            if (!VerifyPinHandshake(stream))
+                            {
+                                try { client.Close(); } catch { }
+                                return;
+                            }
+                            q = micManager.AddClient();
+                            ensureMicCapture();
+                            stream.WriteTimeout = 3000;
+                            while (_running && client.Connected)
+                            {
+                                byte[] pkt = null;
+                                lock (q)
+                                {
+                                    while (q.Count == 0 && _running) Monitor.Wait(q, 200);
+                                    if (q.Count > 0) pkt = q.Dequeue();
+                                }
+                                if (pkt != null) stream.Write(pkt, 0, pkt.Length);
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (q != null) micManager.RemoveClient(q);
+                            try { client.Close(); } catch { }
+                        }
+                    }, ApartmentState.MTA);
+                }
+            }
+            catch { }
+        }
+
+        private static void RunWinMmMicCapture(ClientManager manager, Func<bool> shouldKeepRunning)
+        {
+            if (WinMmAudioIn.waveInGetNumDevs() == 0) return;
+            IntPtr hWaveIn = IntPtr.Zero;
+            const int BufCount = 6;
+            const int BufBytes = 3528;
+            IntPtr[] hdrs = new IntPtr[BufCount];
+            IntPtr[] bufs = new IntPtr[BufCount];
+            int hdrSize = Marshal.SizeOf(typeof(WinMmAudioOut.WAVEHDR));
+            int flagsOff = Marshal.OffsetOf(typeof(WinMmAudioOut.WAVEHDR), "dwFlags").ToInt32();
+            int recOff = Marshal.OffsetOf(typeof(WinMmAudioOut.WAVEHDR), "dwBytesRecorded").ToInt32();
+            AutoResetEvent evt = new AutoResetEvent(false);
+
+            try
+            {
+                var fmt = new WinMmAudioOut.WAVEFORMATEX
+                {
+                    wFormatTag = 1,
+                    nChannels = 2,
+                    nSamplesPerSec = 44100,
+                    nBlockAlign = 4,
+                    nAvgBytesPerSec = 44100 * 4,
+                    wBitsPerSample = 16,
+                    cbSize = 0
+                };
+                uint res = WinMmAudioIn.waveInOpen(out hWaveIn, WinMmAudioIn.WAVE_MAPPER, ref fmt, evt.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, WinMmAudioIn.CALLBACK_EVENT);
+                if (res != 0 || hWaveIn == IntPtr.Zero) return;
+
+                for (int i = 0; i < BufCount; i++)
+                {
+                    hdrs[i] = Marshal.AllocHGlobal(hdrSize);
+                    bufs[i] = Marshal.AllocHGlobal(BufBytes);
+                    var hdr = new WinMmAudioOut.WAVEHDR { lpData = bufs[i], dwBufferLength = BufBytes, dwFlags = 0, dwLoops = 0 };
+                    Marshal.StructureToPtr(hdr, hdrs[i], false);
+                    WinMmAudioIn.waveInPrepareHeader(hWaveIn, hdrs[i], (uint)hdrSize);
+                    WinMmAudioIn.waveInAddBuffer(hWaveIn, hdrs[i], (uint)hdrSize);
+                }
+
+                WinMmAudioIn.waveInStart(hWaveIn);
+                int idx = 0;
+                while (shouldKeepRunning())
+                {
+                    evt.WaitOne(100);
+                    for (int n = 0; n < BufCount; n++)
+                    {
+                        int cur = (idx + n) % BufCount;
+                        uint flags = (uint)Marshal.ReadInt32(hdrs[cur], flagsOff);
+                        if ((flags & WinMmAudioIn.WHDR_DONE) != 0)
+                        {
+                            int recorded = Marshal.ReadInt32(hdrs[cur], recOff);
+                            if (recorded > 0)
+                            {
+                                byte[] pcm = new byte[recorded];
+                                Marshal.Copy(bufs[cur], pcm, 0, recorded);
+                                manager.Broadcast(pcm);
+                            }
+                            WinMmAudioIn.waveInUnprepareHeader(hWaveIn, hdrs[cur], (uint)hdrSize);
+                            var hdr = new WinMmAudioOut.WAVEHDR { lpData = bufs[cur], dwBufferLength = BufBytes, dwFlags = 0, dwLoops = 0 };
+                            Marshal.StructureToPtr(hdr, hdrs[cur], false);
+                            WinMmAudioIn.waveInPrepareHeader(hWaveIn, hdrs[cur], (uint)hdrSize);
+                            WinMmAudioIn.waveInAddBuffer(hWaveIn, hdrs[cur], (uint)hdrSize);
+                            idx = (cur + 1) % BufCount;
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hWaveIn != IntPtr.Zero)
+                {
+                    try { WinMmAudioIn.waveInStop(hWaveIn); } catch { }
+                    try { WinMmAudioIn.waveInReset(hWaveIn); } catch { }
+                    for (int i = 0; i < BufCount; i++)
+                    {
+                        if (hdrs[i] != IntPtr.Zero)
+                        {
+                            try { WinMmAudioIn.waveInUnprepareHeader(hWaveIn, hdrs[i], (uint)hdrSize); } catch { }
+                            Marshal.FreeHGlobal(hdrs[i]);
+                        }
+                        if (bufs[i] != IntPtr.Zero) Marshal.FreeHGlobal(bufs[i]);
+                    }
+                    try { WinMmAudioIn.waveInClose(hWaveIn); } catch { }
+                }
+                evt.Dispose();
             }
         }
 
@@ -1326,6 +1633,914 @@ namespace AudioBridgeWin
         }
     }
 
+    internal static class VideoStreamDecoder
+    {
+        public static string FindFfmpeg(string scriptDir)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(scriptDir))
+                {
+                    string local = Path.Combine(scriptDir, "ffmpeg.exe");
+                    if (File.Exists(local)) return local;
+                }
+                string cwd = Path.Combine(Directory.GetCurrentDirectory(), "ffmpeg.exe");
+                if (File.Exists(cwd)) return cwd;
+                string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+                string[] dirs = pathEnv.Split(';');
+                for (int i = 0; i < dirs.Length; i++)
+                {
+                    string d = dirs[i].Trim();
+                    if (d.Length == 0) continue;
+                    string cand = Path.Combine(d, "ffmpeg.exe");
+                    if (File.Exists(cand)) return cand;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static byte[] ReadExact(NetworkStream stream, int count, Func<bool> isActive)
+        {
+            byte[] buf = new byte[count];
+            int off = 0;
+            while (off < count)
+            {
+                if (!isActive()) return null;
+                try
+                {
+                    int r = stream.Read(buf, off, count - off);
+                    if (r <= 0) return null;
+                    off += r;
+                }
+                catch (IOException ioEx)
+                {
+                    var sockEx = ioEx.InnerException as SocketException;
+                    if (sockEx != null && sockEx.SocketErrorCode == SocketError.TimedOut)
+                    {
+                        continue;
+                    }
+                    throw;
+                }
+            }
+            return buf;
+        }
+
+        public static void DecodeStream(
+            TcpClient client,
+            Func<bool> isActive,
+            string scriptDir,
+            string pin,
+            Action<byte[]> onJpeg,
+            Action<string> onStatus)
+        {
+            Process ffProc = null;
+            Thread ffThread = null;
+
+            Func<bool> ensureFfmpeg = delegate()
+            {
+                if (ffProc != null) return true;
+                string ffPath = FindFfmpeg(scriptDir);
+                if (ffPath == null) return false;
+                var psi = new ProcessStartInfo
+                {
+                    FileName = ffPath,
+                    Arguments = "-hide_banner -loglevel error -fflags nobuffer -flags low_delay -f h264 -i pipe:0 -f image2pipe -vcodec mjpeg -q:v 5 pipe:1",
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                ffProc = Process.Start(psi);
+                Stream stdout = ffProc.StandardOutput.BaseStream;
+                ffThread = new Thread(delegate()
+                {
+                    byte[] rbuf = new byte[65536];
+                    byte[] acc = new byte[512 * 1024];
+                    int accLen = 0;
+                    try
+                    {
+                        while (isActive() && !ffProc.HasExited)
+                        {
+                            int n = stdout.Read(rbuf, 0, rbuf.Length);
+                            if (n <= 0) break;
+                            if (accLen + n > acc.Length)
+                            {
+                                byte[] big = new byte[Math.Max(acc.Length * 2, accLen + n)];
+                                Buffer.BlockCopy(acc, 0, big, 0, accLen);
+                                acc = big;
+                            }
+                            Buffer.BlockCopy(rbuf, 0, acc, accLen, n);
+                            accLen += n;
+
+                            while (true)
+                            {
+                                int soi = -1;
+                                for (int i = 0; i < accLen - 1; i++)
+                                {
+                                    if (acc[i] == 0xFF && acc[i + 1] == 0xD8) { soi = i; break; }
+                                }
+                                if (soi < 0)
+                                {
+                                    if (accLen > 2) { acc[0] = acc[accLen - 1]; accLen = 1; }
+                                    break;
+                                }
+                                if (soi > 0)
+                                {
+                                    Buffer.BlockCopy(acc, soi, acc, 0, accLen - soi);
+                                    accLen -= soi;
+                                }
+                                int eoi = -1;
+                                for (int i = 2; i < accLen - 1; i++)
+                                {
+                                    if (acc[i] == 0xFF && acc[i + 1] == 0xD9) { eoi = i; break; }
+                                }
+                                if (eoi < 0) break;
+                                int jpgLen = eoi + 2;
+                                byte[] jpg = new byte[jpgLen];
+                                Buffer.BlockCopy(acc, 0, jpg, 0, jpgLen);
+                                Buffer.BlockCopy(acc, jpgLen, acc, 0, accLen - jpgLen);
+                                accLen -= jpgLen;
+                                onJpeg(jpg);
+                            }
+                        }
+                    }
+                    catch { }
+                });
+                ffThread.IsBackground = true;
+                ffThread.Start();
+                return true;
+            };
+
+            try
+            {
+                NetworkStream stream = client.GetStream();
+                stream.ReadTimeout = 2000;
+                if (!string.IsNullOrEmpty(pin))
+                {
+                    byte[] pBytes = Encoding.UTF8.GetBytes("PIN:" + pin + "\n");
+                    stream.Write(pBytes, 0, pBytes.Length);
+                }
+
+                while (isActive() && client.Connected)
+                {
+                    byte[] hdr = ReadExact(stream, 8, isActive);
+                    if (hdr == null) break;
+                    string magic = Encoding.ASCII.GetString(hdr, 0, 4);
+                    if (magic == "ERR:")
+                    {
+                        if (onStatus != null) onStatus("PIN invalido ou recusado pelo PC.");
+                        break;
+                    }
+                    int length = (hdr[4] << 24) | (hdr[5] << 16) | (hdr[6] << 8) | hdr[7];
+                    if (length <= 0 || length > 8 * 1024 * 1024) continue;
+                    byte[] payload = ReadExact(stream, length, isActive);
+                    if (payload == null) break;
+
+                    if (magic == "ABJP")
+                    {
+                        onJpeg(payload);
+                    }
+                    else if (magic == "ABH4")
+                    {
+                        if (!ensureFfmpeg())
+                        {
+                            if (onStatus != null) onStatus("Instale ffmpeg.exe para H.264 ou aguarde JPEG.");
+                            break;
+                        }
+                        Stream stdin = ffProc.StandardInput.BaseStream;
+                        stdin.Write(payload, 0, payload.Length);
+                        stdin.Flush();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (isActive() && onStatus != null) onStatus("Ligacao de ecra terminada: " + ex.Message);
+            }
+            finally
+            {
+                if (ffProc != null)
+                {
+                    try { ffProc.StandardInput.Close(); } catch { }
+                    try { if (!ffProc.HasExited) ffProc.Kill(); } catch { }
+                    try { ffProc.Dispose(); } catch { }
+                }
+                if (ffThread != null) { try { ffThread.Join(300); } catch { } }
+            }
+        }
+    }
+
+    internal sealed class BufferedCanvasPanel : Panel
+    {
+        public BufferedCanvasPanel()
+        {
+            DoubleBuffered = true;
+            BackColor = Color.FromArgb(14, 18, 26);
+        }
+    }
+
+    public sealed class PhoneScreenViewerForm : Form
+    {
+        private readonly string _scriptDir;
+        private readonly Label _statusLbl;
+        private readonly BufferedCanvasPanel _canvas;
+        private readonly TextBox _textBox;
+        private readonly object _connLock = new object();
+        private TcpClient _client;
+        private NetworkStream _stream;
+        private volatile bool _active = false;
+        private Bitmap _currentBmp;
+        private RectangleF _drawRect = new RectangleF(0, 0, 1, 1);
+        private Point _pressPt;
+        private long _pressTicks;
+        private bool _dragging = false;
+
+        public PhoneScreenViewerForm(string scriptDir)
+        {
+            _scriptDir = scriptDir ?? "";
+            Text = "SinalLivre — Ecra do Telemovel";
+            Width = 460;
+            Height = 780;
+            StartPosition = FormStartPosition.CenterScreen;
+
+            _statusLbl = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 24,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Text = "  A aguardar partilha de ecra do telemovel...",
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+            };
+
+            var hintLbl = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 32,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Text = "  Controlo remoto: clique = Tap, arrastar = Swipe. Requer Acessibilidade -> SinalLivre (ou ADB).",
+                ForeColor = Color.DimGray,
+                Font = new Font("Segoe UI", 8f)
+            };
+
+            var bottomPanel = new Panel { Dock = DockStyle.Bottom, Height = 78, Padding = new Padding(6) };
+            var navPanel = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 32, FlowDirection = FlowDirection.LeftToRight };
+            var btnBack = new Button { Text = "< Voltar", Width = 95, Height = 28 };
+            var btnHome = new Button { Text = "Inicio", Width = 95, Height = 28 };
+            var btnRecents = new Button { Text = "Recentes", Width = 95, Height = 28 };
+            var btnBs = new Button { Text = "Apagar", Width = 80, Height = 28 };
+            btnBack.Click += delegate { SendJson("{\"cmd\":\"nav\",\"action\":\"back\"}"); };
+            btnHome.Click += delegate { SendJson("{\"cmd\":\"nav\",\"action\":\"home\"}"); };
+            btnRecents.Click += delegate { SendJson("{\"cmd\":\"nav\",\"action\":\"recents\"}"); };
+            btnBs.Click += delegate { SendJson("{\"cmd\":\"backspace\"}"); };
+            navPanel.Controls.AddRange(new Control[] { btnBack, btnHome, btnRecents, btnBs });
+
+            var txtPanel = new Panel { Dock = DockStyle.Bottom, Height = 30 };
+            _textBox = new TextBox { Dock = DockStyle.Fill };
+            var btnSend = new Button { Dock = DockStyle.Right, Text = "Enviar", Width = 84 };
+            btnSend.Click += delegate { SendTextInput(); };
+            _textBox.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; SendTextInput(); }
+            };
+            txtPanel.Controls.Add(_textBox);
+            txtPanel.Controls.Add(btnSend);
+            bottomPanel.Controls.Add(navPanel);
+            bottomPanel.Controls.Add(txtPanel);
+
+            _canvas = new BufferedCanvasPanel { Dock = DockStyle.Fill };
+            _canvas.Paint += OnCanvasPaint;
+            _canvas.MouseDown += OnCanvasMouseDown;
+            _canvas.MouseUp += OnCanvasMouseUp;
+
+            Controls.Add(_canvas);
+            Controls.Add(hintLbl);
+            Controls.Add(_statusLbl);
+            Controls.Add(bottomPanel);
+
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                if (e.CloseReason == CloseReason.UserClosing)
+                {
+                    CloseStream();
+                    e.Cancel = true;
+                    Hide();
+                }
+            };
+        }
+
+        public void CloseStream()
+        {
+            _active = false;
+            lock (_connLock)
+            {
+                if (_client != null) { try { _client.Close(); } catch { } _client = null; }
+                _stream = null;
+            }
+        }
+
+        public void AttachConnection(TcpClient client, string remoteIp)
+        {
+            CloseStream();
+            _active = true;
+            NetworkStream netStream = client.GetStream();
+            lock (_connLock)
+            {
+                _client = client;
+                _stream = netStream;
+            }
+            string caps = (VideoStreamDecoder.FindFfmpeg(_scriptDir) != null) ? "CAPS:H264\n" : "CAPS:JPEG\n";
+            try
+            {
+                client.NoDelay = true;
+                byte[] capsBytes = Encoding.ASCII.GetBytes(caps);
+                netStream.Write(capsBytes, 0, capsBytes.Length);
+            }
+            catch { }
+
+            BeginInvoke((Action)delegate
+            {
+                _statusLbl.Text = "  Ecra ligado: " + remoteIp;
+                _statusLbl.ForeColor = Color.DarkGreen;
+                Show();
+                BringToFront();
+            });
+
+            var t = new Thread(delegate()
+            {
+                VideoStreamDecoder.DecodeStream(
+                    client,
+                    delegate() { return _active; },
+                    _scriptDir,
+                    "",
+                    delegate(byte[] jpg)
+                    {
+                        try
+                        {
+                            using (var ms = new MemoryStream(jpg))
+                            {
+                                var bmp = new Bitmap(ms);
+                                if (IsHandleCreated && !IsDisposed)
+                                {
+                                    BeginInvoke((Action)delegate
+                                    {
+                                        if (_currentBmp != null) _currentBmp.Dispose();
+                                        _currentBmp = bmp;
+                                        _canvas.Invalidate();
+                                    });
+                                }
+                                else { bmp.Dispose(); }
+                            }
+                        }
+                        catch { }
+                    },
+                    delegate(string msg)
+                    {
+                        if (IsHandleCreated && !IsDisposed)
+                        {
+                            BeginInvoke((Action)delegate { _statusLbl.Text = "  " + msg; _statusLbl.ForeColor = Color.DimGray; });
+                        }
+                    }
+                );
+                if (IsHandleCreated && !IsDisposed)
+                {
+                    BeginInvoke((Action)delegate { _statusLbl.Text = "  Partilha terminada (a aguardar)"; _statusLbl.ForeColor = Color.DimGray; });
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void SendJson(string json)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(json + "\n");
+            lock (_connLock)
+            {
+                if (_stream == null) return;
+                try { _stream.Write(data, 0, data.Length); } catch { }
+            }
+        }
+
+        private void SendTextInput()
+        {
+            string raw = _textBox.Text;
+            if (string.IsNullOrEmpty(raw)) return;
+            string esc = raw.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", " ").Replace("\r", "");
+            SendJson("{\"cmd\":\"text\",\"value\":\"" + esc + "\"}");
+            _textBox.Clear();
+        }
+
+        private void OnCanvasPaint(object sender, PaintEventArgs e)
+        {
+            if (_currentBmp == null) return;
+            float cw = Math.Max(1, _canvas.ClientSize.Width);
+            float ch = Math.Max(1, _canvas.ClientSize.Height);
+            float iw = Math.Max(1, _currentBmp.Width);
+            float ih = Math.Max(1, _currentBmp.Height);
+            float scale = Math.Min(cw / iw, ch / ih);
+            float dw = iw * scale;
+            float dh = ih * scale;
+            float dx = (cw - dw) / 2f;
+            float dy = (ch - dh) / 2f;
+            _drawRect = new RectangleF(dx, dy, dw, dh);
+            e.Graphics.InterpolationMode = InterpolationMode.Bilinear;
+            e.Graphics.DrawImage(_currentBmp, dx, dy, dw, dh);
+        }
+
+        private PointF ToNormalized(Point p)
+        {
+            float nx = (p.X - _drawRect.X) / Math.Max(1f, _drawRect.Width);
+            float ny = (p.Y - _drawRect.Y) / Math.Max(1f, _drawRect.Height);
+            if (nx < 0f) nx = 0f; else if (nx > 1f) nx = 1f;
+            if (ny < 0f) ny = 0f; else if (ny > 1f) ny = 1f;
+            return new PointF(nx, ny);
+        }
+
+        private void OnCanvasMouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            _pressPt = e.Location;
+            _pressTicks = Environment.TickCount;
+            _dragging = true;
+        }
+
+        private void OnCanvasMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || !_dragging) return;
+            _dragging = false;
+            double dist = Math.Sqrt(Math.Pow(e.X - _pressPt.X, 2) + Math.Pow(e.Y - _pressPt.Y, 2));
+            PointF p1 = ToNormalized(_pressPt);
+            if (dist < 14.0)
+            {
+                SendJson(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "{{\"cmd\":\"tap\",\"x\":{0:F4},\"y\":{1:F4}}}", p1.X, p1.Y));
+            }
+            else
+            {
+                PointF p2 = ToNormalized(e.Location);
+                int ms = Math.Max(120, Math.Min(900, Environment.TickCount - (int)_pressTicks));
+                SendJson(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "{{\"cmd\":\"swipe\",\"x1\":{0:F4},\"y1\":{1:F4},\"x2\":{2:F4},\"y2\":{3:F4},\"ms\":{4}}}",
+                    p1.X, p1.Y, p2.X, p2.Y, ms));
+            }
+        }
+    }
+
+    internal sealed class DiscoveredPcEntry
+    {
+        public string Ip;
+        public string Name;
+        public int AudioPort;
+        public string MediaTag;
+        public int VideoPort;
+        public int MicPort;
+        public bool PinRequired;
+        public DateTime LastSeen;
+
+        public string Key { get { return Ip + ":" + VideoPort; } }
+        public override string ToString()
+        {
+            string tag = MediaTag.Contains("VIDEO") ? "[TV]" : "[Audio]";
+            string lk = PinRequired ? " [PIN]" : "";
+            return tag + " " + Name + lk + " (" + Ip + ")";
+        }
+    }
+
+    public sealed class ClassroomTvForm : Form
+    {
+        private readonly string _scriptDir;
+        private readonly bool _exitAppOnClose;
+        private readonly Dictionary<string, DiscoveredPcEntry> _devices = new Dictionary<string, DiscoveredPcEntry>();
+        private readonly List<DiscoveredPcEntry> _ordered = new List<DiscoveredPcEntry>();
+        private readonly ListBox _listBox;
+        private readonly TextBox _pinBox;
+        private readonly TextBox _manualIpBox;
+        private readonly Label _activeLbl;
+        private readonly Label _statusLbl;
+        private readonly ComboBox _audioCombo;
+        private readonly BufferedCanvasPanel _canvas;
+        private readonly System.Windows.Forms.Timer _pruneTimer;
+
+        private string _selectedKey;
+        private volatile bool _discRunning = false;
+        private volatile bool _videoActive = false;
+        private volatile bool _audioActive = false;
+        private UdpClient _discUdp;
+        private TcpClient _videoSock;
+        private TcpClient _audioSock;
+        private Bitmap _currentBmp;
+        private byte[] _latestJpg;
+        private bool _isFullscreen = false;
+        private FormBorderStyle _prevBorder;
+        private FormWindowState _prevState;
+
+        public ClassroomTvForm(string initialPin, string scriptDir, bool exitAppOnClose)
+        {
+            _scriptDir = scriptDir ?? "";
+            _exitAppOnClose = exitAppOnClose;
+
+            Text = "SinalLivre — Modo TV (Monitorizacao de Sala)";
+            Width = 1080;
+            Height = 680;
+            StartPosition = FormStartPosition.CenterScreen;
+            KeyPreview = true;
+
+            var side = new Panel { Dock = DockStyle.Left, Width = 285, Padding = new Padding(8) };
+            var lblTitle = new Label { Dock = DockStyle.Top, Height = 24, Text = "Computadores na Rede", Font = new Font("Segoe UI", 10f, FontStyle.Bold) };
+            var pinPanel = new Panel { Dock = DockStyle.Top, Height = 28 };
+            var lblPin = new Label { Dock = DockStyle.Left, Width = 42, Text = "PIN:", TextAlign = ContentAlignment.MiddleLeft };
+            _pinBox = new TextBox { Dock = DockStyle.Fill, Text = initialPin ?? "" };
+            pinPanel.Controls.Add(_pinBox);
+            pinPanel.Controls.Add(lblPin);
+
+            _listBox = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false };
+            _listBox.SelectedIndexChanged += delegate
+            {
+                var entry = _listBox.SelectedItem as DiscoveredPcEntry;
+                if (entry != null && entry.Key != _selectedKey) ConnectEntry(entry);
+            };
+
+            var manPanel = new Panel { Dock = DockStyle.Bottom, Height = 64, Padding = new Padding(0, 6, 0, 0) };
+            _manualIpBox = new TextBox { Dock = DockStyle.Top };
+            var btnManual = new Button { Dock = DockStyle.Bottom, Height = 26, Text = "Abrir IP Manual (porta 5002)" };
+            btnManual.Click += delegate
+            {
+                string ip = _manualIpBox.Text.Trim();
+                if (ip.Length == 0) return;
+                var e = new DiscoveredPcEntry
+                {
+                    Ip = ip, Name = ip, AudioPort = 5000, MediaTag = "AUDIO_VIDEO",
+                    VideoPort = 5002, MicPort = 5004, PinRequired = false, LastSeen = DateTime.UtcNow
+                };
+                _devices[e.Key] = e;
+                RebuildList();
+                ConnectEntry(e);
+            };
+            manPanel.Controls.Add(_manualIpBox);
+            manPanel.Controls.Add(btnManual);
+
+            side.Controls.Add(_listBox);
+            side.Controls.Add(pinPanel);
+            side.Controls.Add(lblTitle);
+            side.Controls.Add(manPanel);
+
+            var topBar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(6) };
+            var btnPrev = new Button { Text = "< Anterior", Width = 86, Height = 28 };
+            var btnNext = new Button { Text = "Seguinte >", Width = 86, Height = 28 };
+            _activeLbl = new Label { AutoSize = false, Width = 240, Height = 28, TextAlign = ContentAlignment.MiddleLeft, Text = "Nenhum PC seleccionado", Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+            _audioCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 155 };
+            _audioCombo.Items.AddRange(new object[] { "Silencio", "Audio PC (5000)", "Mic PC (5004)" });
+            _audioCombo.SelectedIndex = 0;
+            _audioCombo.SelectedIndexChanged += delegate
+            {
+                StopAudioStream();
+                if (_selectedKey != null && _devices.ContainsKey(_selectedKey)) StartAudioStream(_devices[_selectedKey]);
+            };
+            var btnSnap = new Button { Text = "Captura", Width = 78, Height = 28 };
+            var btnFs = new Button { Text = "Ecra Inteiro", Width = 92, Height = 28 };
+            btnPrev.Click += delegate { Zap(-1); };
+            btnNext.Click += delegate { Zap(+1); };
+            btnSnap.Click += delegate { SaveSnapshot(); };
+            btnFs.Click += delegate { ToggleFullscreen(); };
+            topBar.Controls.AddRange(new Control[] { btnPrev, btnNext, _activeLbl, _audioCombo, btnSnap, btnFs });
+
+            _statusLbl = new Label { Dock = DockStyle.Bottom, Height = 24, TextAlign = ContentAlignment.MiddleLeft, Text = "  A escuta de computadores na rede (UDP 5001)..." };
+            _canvas = new BufferedCanvasPanel { Dock = DockStyle.Fill };
+            _canvas.Paint += OnPaintCanvas;
+
+            var right = new Panel { Dock = DockStyle.Fill };
+            right.Controls.Add(_canvas);
+            right.Controls.Add(topBar);
+            right.Controls.Add(_statusLbl);
+
+            Controls.Add(right);
+            Controls.Add(side);
+
+            KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (_pinBox.Focused || _manualIpBox.Focused) return;
+                if (e.KeyCode == Keys.Left) { Zap(-1); e.Handled = true; }
+                else if (e.KeyCode == Keys.Right) { Zap(+1); e.Handled = true; }
+                else if (e.KeyCode == Keys.F11) { ToggleFullscreen(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Escape && _isFullscreen) { ToggleFullscreen(); e.Handled = true; }
+            };
+
+            _pruneTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+            _pruneTimer.Tick += delegate
+            {
+                DateTime now = DateTime.UtcNow;
+                var rm = new List<string>();
+                foreach (var kv in _devices)
+                {
+                    if ((now - kv.Value.LastSeen).TotalSeconds > 12.0) rm.Add(kv.Key);
+                }
+                if (rm.Count > 0)
+                {
+                    for (int i = 0; i < rm.Count; i++) _devices.Remove(rm[i]);
+                    RebuildList();
+                }
+            };
+
+            Shown += delegate { StartDiscovery(); _pruneTimer.Start(); };
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            {
+                StopStreams();
+                StopDiscovery();
+                _pruneTimer.Stop();
+                if (!_exitAppOnClose && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    Hide();
+                }
+            };
+        }
+
+        private void ToggleFullscreen()
+        {
+            if (_isFullscreen)
+            {
+                FormBorderStyle = _prevBorder;
+                WindowState = _prevState;
+                _isFullscreen = false;
+            }
+            else
+            {
+                _prevBorder = FormBorderStyle;
+                _prevState = WindowState;
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Maximized;
+                _isFullscreen = true;
+            }
+        }
+
+        private void StartDiscovery()
+        {
+            if (_discRunning) return;
+            _discRunning = true;
+            var t = new Thread(delegate()
+            {
+                try
+                {
+                    _discUdp = new UdpClient();
+                    _discUdp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    _discUdp.Client.Bind(new IPEndPoint(IPAddress.Any, 5001));
+                    _discUdp.Client.ReceiveTimeout = 800;
+                    IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                    while (_discRunning)
+                    {
+                        try
+                        {
+                            byte[] data = _discUdp.Receive(ref ep);
+                            string msg = Encoding.UTF8.GetString(data).Trim();
+                            string[] p = msg.Split('|');
+                            if (p.Length < 3 || p[0] != "AUDIOBRIDGE_PC") continue;
+                            string ip = ep.Address.ToString();
+                            string name = string.IsNullOrWhiteSpace(p[1]) ? ip : p[1].Trim();
+                            int aPort = 5000; int.TryParse(p[2], out aPort);
+                            string mTag = p.Length >= 4 ? p[3].Trim() : "AUDIO";
+                            int vPort = 5002; if (p.Length >= 5) int.TryParse(p[4], out vPort);
+                            int mPort = 5004; if (p.Length >= 6) int.TryParse(p[5], out mPort);
+                            bool pinReq = (p.Length >= 7 && p[6].Trim() == "1");
+                            if (IsHandleCreated && !IsDisposed)
+                            {
+                                BeginInvoke((Action)delegate
+                                {
+                                    string key = ip + ":" + vPort;
+                                    bool isNew = !_devices.ContainsKey(key);
+                                    _devices[key] = new DiscoveredPcEntry
+                                    {
+                                        Ip = ip, Name = name, AudioPort = aPort, MediaTag = mTag,
+                                        VideoPort = vPort, MicPort = mPort, PinRequired = pinReq, LastSeen = DateTime.UtcNow
+                                    };
+                                    if (isNew) RebuildList();
+                                });
+                            }
+                        }
+                        catch (SocketException) { }
+                    }
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void StopDiscovery()
+        {
+            _discRunning = false;
+            if (_discUdp != null) { try { _discUdp.Close(); } catch { } _discUdp = null; }
+        }
+
+        private void RebuildList()
+        {
+            _ordered.Clear();
+            foreach (var v in _devices.Values) _ordered.Add(v);
+            _ordered.Sort(delegate(DiscoveredPcEntry a, DiscoveredPcEntry b) { return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase); });
+            _listBox.BeginUpdate();
+            _listBox.Items.Clear();
+            int selIdx = -1;
+            for (int i = 0; i < _ordered.Count; i++)
+            {
+                _listBox.Items.Add(_ordered[i]);
+                if (_ordered[i].Key == _selectedKey) selIdx = i;
+            }
+            if (selIdx >= 0) _listBox.SelectedIndex = selIdx;
+            _listBox.EndUpdate();
+        }
+
+        private void Zap(int delta)
+        {
+            if (_ordered.Count == 0) return;
+            int idx = 0;
+            for (int i = 0; i < _ordered.Count; i++)
+            {
+                if (_ordered[i].Key == _selectedKey) { idx = (i + delta + _ordered.Count) % _ordered.Count; break; }
+            }
+            ConnectEntry(_ordered[idx]);
+            RebuildList();
+        }
+
+        private void StopStreams()
+        {
+            _videoActive = false;
+            if (_videoSock != null) { try { _videoSock.Close(); } catch { } _videoSock = null; }
+            StopAudioStream();
+        }
+
+        private void StopAudioStream()
+        {
+            _audioActive = false;
+            if (_audioSock != null) { try { _audioSock.Close(); } catch { } _audioSock = null; }
+        }
+
+        private void ConnectEntry(DiscoveredPcEntry dev)
+        {
+            StopStreams();
+            _selectedKey = dev.Key;
+            if (_currentBmp != null) { _currentBmp.Dispose(); _currentBmp = null; }
+            _latestJpg = null;
+            _canvas.Invalidate();
+            _activeLbl.Text = dev.Name + " (" + dev.Ip + ")";
+            StartVideoStream(dev);
+            StartAudioStream(dev);
+        }
+
+        private void StartVideoStream(DiscoveredPcEntry dev)
+        {
+            _videoActive = true;
+            string pin = _pinBox.Text.Trim();
+            var t = new Thread(delegate()
+            {
+                TcpClient client = new TcpClient();
+                _videoSock = client;
+                try
+                {
+                    IAsyncResult ar = client.BeginConnect(dev.Ip, dev.VideoPort, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(4))) throw new TimeoutException("Timeout");
+                    client.EndConnect(ar);
+                    if (IsHandleCreated && !IsDisposed)
+                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Ligado ao ecra de " + dev.Name; });
+                    VideoStreamDecoder.DecodeStream(
+                        client,
+                        delegate() { return _videoActive; },
+                        _scriptDir,
+                        pin,
+                        delegate(byte[] jpg)
+                        {
+                            _latestJpg = jpg;
+                            try
+                            {
+                                using (var ms = new MemoryStream(jpg))
+                                {
+                                    var bmp = new Bitmap(ms);
+                                    if (IsHandleCreated && !IsDisposed)
+                                    {
+                                        BeginInvoke((Action)delegate
+                                        {
+                                            if (_currentBmp != null) _currentBmp.Dispose();
+                                            _currentBmp = bmp;
+                                            _canvas.Invalidate();
+                                        });
+                                    }
+                                    else { bmp.Dispose(); }
+                                }
+                            }
+                            catch { }
+                        },
+                        delegate(string msg)
+                        {
+                            if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)delegate { _statusLbl.Text = "  " + msg; });
+                        }
+                    );
+                }
+                catch (Exception ex)
+                {
+                    if (_videoActive && IsHandleCreated && !IsDisposed)
+                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Sem video em " + dev.Ip + ":" + dev.VideoPort + " (" + ex.Message + ")"; });
+                }
+                finally { try { client.Close(); } catch { } }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void StartAudioStream(DiscoveredPcEntry dev)
+        {
+            int idx = _audioCombo.SelectedIndex;
+            if (idx <= 0) return;
+            _audioActive = true;
+            string pin = _pinBox.Text.Trim();
+            int targetPort = (idx == 2) ? dev.MicPort : dev.AudioPort;
+
+            var t = new Thread(delegate()
+            {
+                WaveOutPlayer player = null;
+                TcpClient client = new TcpClient();
+                _audioSock = client;
+                try
+                {
+                    player = new WaveOutPlayer(WinMmAudioOut.WAVE_MAPPER);
+                    IAsyncResult ar = client.BeginConnect(dev.Ip, targetPort, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(4))) throw new TimeoutException("Timeout");
+                    client.EndConnect(ar);
+                    NetworkStream ns = client.GetStream();
+                    ns.ReadTimeout = 2000;
+                    if (!string.IsNullOrEmpty(pin))
+                    {
+                        byte[] pb = Encoding.UTF8.GetBytes("PIN:" + pin + "\n");
+                        ns.Write(pb, 0, pb.Length);
+                    }
+                    byte[] buf = new byte[4096];
+                    bool checkedPin = false;
+                    while (_audioActive && client.Connected)
+                    {
+                        int n = ns.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        if (!checkedPin)
+                        {
+                            checkedPin = true;
+                            if (n >= 7 && Encoding.ASCII.GetString(buf, 0, 7) == "ERR:PIN")
+                            {
+                                if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)delegate { _statusLbl.Text = "  PIN invalido para o audio deste PC."; });
+                                break;
+                            }
+                        }
+                        int aligned = n - (n % 4);
+                        if (aligned > 0) player.WritePcm(buf, 0, aligned);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (_audioActive && IsHandleCreated && !IsDisposed)
+                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Audio indisponivel (" + targetPort + "): " + ex.Message; });
+                }
+                finally
+                {
+                    try { client.Close(); } catch { }
+                    if (player != null) { try { player.Dispose(); } catch { } }
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void SaveSnapshot()
+        {
+            byte[] jpg = _latestJpg;
+            if (jpg == null)
+            {
+                _statusLbl.Text = "  Sem imagem disponivel para capturar.";
+                return;
+            }
+            try
+            {
+                string dir = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+                string file = Path.Combine(dir, "SinalLivre_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".jpg");
+                File.WriteAllBytes(file, jpg);
+                _statusLbl.Text = "  Captura guardada: " + file;
+            }
+            catch (Exception ex) { _statusLbl.Text = "  Erro captura: " + ex.Message; }
+        }
+
+        private void OnPaintCanvas(object sender, PaintEventArgs e)
+        {
+            if (_currentBmp == null) return;
+            float cw = Math.Max(1, _canvas.ClientSize.Width);
+            float ch = Math.Max(1, _canvas.ClientSize.Height);
+            float iw = Math.Max(1, _currentBmp.Width);
+            float ih = Math.Max(1, _currentBmp.Height);
+            float scale = Math.Min(cw / iw, ch / ih);
+            float dw = iw * scale;
+            float dh = ih * scale;
+            e.Graphics.InterpolationMode = InterpolationMode.Bilinear;
+            e.Graphics.DrawImage(_currentBmp, (cw - dw) / 2f, (ch - dh) / 2f, dw, dh);
+        }
+    }
+
     public sealed class TrayApplicationContext : ApplicationContext
     {
         private readonly AudioBridgeEngine _engine;
@@ -1340,12 +2555,17 @@ namespace AudioBridgeWin
         private readonly ToolStripMenuItem _contentAudioItem;
         private readonly ToolStripMenuItem _contentAudioVideoItem;
         private readonly ToolStripMenuItem _contentVideoItem;
+        private readonly ToolStripMenuItem _pinItem;
         private readonly ToolStripMenuItem _targetsItem;
         private readonly ToolStripMenuItem _outputMenuItem;
+        private readonly ToolStripMenuItem _tvModeItem;
+        private readonly ToolStripMenuItem _phoneScreenItem;
         private readonly SynchronizationContext _uiSync;
         private readonly string _primaryIp;
         private readonly Icon _activeIcon;
         private readonly Icon _inactiveIcon;
+        private PhoneScreenViewerForm _phoneViewer;
+        private ClassroomTvForm _tvForm;
 
         public TrayApplicationContext(AudioBridgeEngine engine)
         {
@@ -1375,7 +2595,7 @@ namespace AudioBridgeWin
             _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis (Transmitir)");
             _modePcToPhonesItem.Click += delegate { SwitchMode(BridgeMode.PcToPhones); };
 
-            _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC (Microfone)");
+            _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC (Microfone + Ecra)");
             _modePhoneMicItem.Click += delegate { SwitchMode(BridgeMode.PhoneMicToPc); };
 
             var modeMenu = new ToolStripMenuItem("Modo");
@@ -1396,15 +2616,26 @@ namespace AudioBridgeWin
             _contentMenuItem.DropDownItems.Add(_contentAudioVideoItem);
             _contentMenuItem.DropDownItems.Add(_contentVideoItem);
 
+            _pinItem = new ToolStripMenuItem("Definir PIN da Sala...");
+            _pinItem.Click += delegate { PromptPinDialog(); };
+
             _targetsItem = new ToolStripMenuItem("Enviar para IPs especificos...");
             _targetsItem.Click += delegate { PromptTargetsDialog(); };
 
-            _outputMenuItem = new ToolStripMenuItem("Saida de audio (Microfone)");
+            _outputMenuItem = new ToolStripMenuItem("Saida de audio (Telemovel -> PC)");
             PopulateOutputDevices();
+
+            _tvModeItem = new ToolStripMenuItem("Abrir Modo TV (Monitorizar Sala)...");
+            _tvModeItem.Click += delegate { OpenTvWindow(); };
+
+            _phoneScreenItem = new ToolStripMenuItem("Ver Ecra do Telemovel...");
+            _phoneScreenItem.Click += delegate { GetOrCreatePhoneViewer().Show(); };
 
             var exitItem = new ToolStripMenuItem("Sair");
             exitItem.Click += delegate
             {
+                if (_phoneViewer != null) { try { _phoneViewer.CloseStream(); _phoneViewer.Dispose(); } catch { } }
+                if (_tvForm != null) { try { _tvForm.Dispose(); } catch { } }
                 _engine.Stop();
                 _notifyIcon.Visible = false;
                 _notifyIcon.Dispose();
@@ -1419,8 +2650,12 @@ namespace AudioBridgeWin
             _menu.Items.Add(_toggleItem);
             _menu.Items.Add(modeMenu);
             _menu.Items.Add(_contentMenuItem);
+            _menu.Items.Add(_pinItem);
             _menu.Items.Add(_targetsItem);
             _menu.Items.Add(_outputMenuItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add(_tvModeItem);
+            _menu.Items.Add(_phoneScreenItem);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(exitItem);
 
@@ -1441,6 +2676,14 @@ namespace AudioBridgeWin
                 }
             };
 
+            _engine.PhoneScreenConnected += delegate(TcpClient client, string ip)
+            {
+                _uiSync.Post(delegate
+                {
+                    GetOrCreatePhoneViewer().AttachConnection(client, ip);
+                }, null);
+            };
+
             _engine.StateChanged += delegate
             {
                 _uiSync.Post(delegate { UpdateUi(); }, null);
@@ -1449,6 +2692,26 @@ namespace AudioBridgeWin
             _engine.Start();
             UpdateUi();
             _notifyIcon.ShowBalloonTip(2500, "SinalLivre PC activo", "IP: " + _primaryIp + " | Clique no icone para opcoes.", ToolTipIcon.Info);
+        }
+
+        private PhoneScreenViewerForm GetOrCreatePhoneViewer()
+        {
+            if (_phoneViewer == null || _phoneViewer.IsDisposed)
+            {
+                _phoneViewer = new PhoneScreenViewerForm(_engine.ScriptDirectory);
+                IntPtr h = _phoneViewer.Handle;
+            }
+            return _phoneViewer;
+        }
+
+        private void OpenTvWindow()
+        {
+            if (_tvForm == null || _tvForm.IsDisposed)
+            {
+                _tvForm = new ClassroomTvForm(_engine.RoomPin, _engine.ScriptDirectory, false);
+            }
+            _tvForm.Show();
+            _tvForm.BringToFront();
         }
 
         private void SwitchMode(BridgeMode newMode)
@@ -1470,6 +2733,50 @@ namespace AudioBridgeWin
             _engine.ContentMode = newContent;
             if (wasRunning) _engine.Start();
             UpdateUi();
+            if (newContent != PcContentMode.AudioOnly)
+            {
+                _notifyIcon.ShowBalloonTip(2500, "Partilha de Ecra Activa", "O seu ecra esta visivel na rede local (Modo TV / Telemoveis).", ToolTipIcon.Warning);
+            }
+        }
+
+        private void PromptPinDialog()
+        {
+            using (var form = new Form())
+            using (var label = new Label())
+            using (var textBox = new TextBox())
+            using (var btnOk = new Button())
+            using (var btnClear = new Button())
+            {
+                form.Text = "PIN da Sala (Modo TV)";
+                form.Width = 360;
+                form.Height = 160;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterScreen;
+                form.MaximizeBox = false;
+                form.MinimizeBox = false;
+
+                label.Text = "Codigo PIN opcional (vazio = livre):";
+                label.Left = 14; label.Top = 14; label.Width = 320;
+                textBox.Text = _engine.RoomPin;
+                textBox.Left = 14; textBox.Top = 38; textBox.Width = 315;
+
+                btnClear.Text = "Remover PIN";
+                btnClear.Left = 14; btnClear.Top = 74; btnClear.Width = 110;
+                btnClear.Click += delegate { textBox.Text = ""; form.DialogResult = DialogResult.OK; form.Close(); };
+
+                btnOk.Text = "Aplicar";
+                btnOk.Left = 229; btnOk.Top = 74; btnOk.Width = 100;
+                btnOk.DialogResult = DialogResult.OK;
+                form.AcceptButton = btnOk;
+                form.Controls.AddRange(new Control[] { label, textBox, btnClear, btnOk });
+
+                if (form.ShowDialog() == DialogResult.OK)
+                {
+                    _engine.RoomPin = textBox.Text.Trim();
+                    if (_engine.IsRunning) { _engine.Stop(); _engine.Start(); }
+                    UpdateUi();
+                }
+            }
         }
 
         private void PopulateOutputDevices()
@@ -1512,25 +2819,17 @@ namespace AudioBridgeWin
                 form.MinimizeBox = false;
 
                 label.Text = "IPs separados por virgula (vazio = modo automatico):";
-                label.Left = 14;
-                label.Top = 14;
-                label.Width = 340;
+                label.Left = 14; label.Top = 14; label.Width = 340;
 
                 textBox.Text = _engine.ConnectTargets;
-                textBox.Left = 14;
-                textBox.Top = 38;
-                textBox.Width = 335;
+                textBox.Left = 14; textBox.Top = 38; textBox.Width = 335;
 
                 btnClear.Text = "Modo Automatico";
-                btnClear.Left = 14;
-                btnClear.Top = 76;
-                btnClear.Width = 120;
+                btnClear.Left = 14; btnClear.Top = 76; btnClear.Width = 120;
                 btnClear.Click += delegate { textBox.Text = ""; form.DialogResult = DialogResult.OK; form.Close(); };
 
                 btnOk.Text = "Aplicar";
-                btnOk.Left = 249;
-                btnOk.Top = 76;
-                btnOk.Width = 100;
+                btnOk.Left = 249; btnOk.Top = 76; btnOk.Width = 100;
                 btnOk.DialogResult = DialogResult.OK;
 
                 form.AcceptButton = btnOk;
@@ -1557,10 +2856,12 @@ namespace AudioBridgeWin
             _contentAudioItem.Checked = (_engine.ContentMode == PcContentMode.AudioOnly);
             _contentAudioVideoItem.Checked = (_engine.ContentMode == PcContentMode.AudioAndVideo);
             _contentVideoItem.Checked = (_engine.ContentMode == PcContentMode.VideoOnly);
+            _pinItem.Text = string.IsNullOrEmpty(_engine.RoomPin) ? "Definir PIN da Sala..." : ("PIN da Sala: " + _engine.RoomPin + "...");
             _targetsItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones && _engine.ContentMode == PcContentMode.AudioOnly);
             _outputMenuItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc);
+            _phoneScreenItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc);
 
-            string modeStr = (_engine.Mode == BridgeMode.PcToPhones) ? _engine.GetContentLabel() : "Microfone do Telemovel";
+            string modeStr = (_engine.Mode == BridgeMode.PcToPhones) ? _engine.GetContentLabel() : "Microfone + Ecra";
             string statusStr;
             if (!running)
             {
@@ -1573,7 +2874,7 @@ namespace AudioBridgeWin
             }
             else
             {
-                statusStr = "Microfone activo (porta " + _engine.Port + ")";
+                statusStr = "Receptor telemovel (Audio " + _engine.Port + " / Ecra " + _engine.VideoPort + ")";
             }
 
             _statusItem.Text = statusStr;
@@ -1616,7 +2917,60 @@ namespace AudioBridgeWin
             return PcContentMode.AudioOnly;
         }
 
-        public static void RunTray(string connectIp, int port, int videoPort, string contentMode, string pcName, bool micMode, string scriptDir)
+        public static void RunTvMode(string pin, string scriptDir)
+        {
+            NativeWindowHelper.EnableDpiAwareness();
+            NativeWindowHelper.HideConsole();
+            var uiThread = new Thread(delegate()
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new ClassroomTvForm(pin, scriptDir, true));
+            });
+            uiThread.SetApartmentState(ApartmentState.STA);
+            uiThread.Start();
+            uiThread.Join();
+        }
+
+        public static void RunReceiveScreen(int videoPort, string scriptDir)
+        {
+            NativeWindowHelper.EnableDpiAwareness();
+            NativeWindowHelper.HideConsole();
+            var uiThread = new Thread(delegate()
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                var form = new PhoneScreenViewerForm(scriptDir);
+                IntPtr ensureHandle = form.Handle;
+                bool running = true;
+                var srv = new TcpListener(IPAddress.Any, videoPort);
+                srv.Start();
+                var acceptThread = new Thread(delegate()
+                {
+                    try
+                    {
+                        while (running)
+                        {
+                            if (!srv.Pending()) { Thread.Sleep(40); continue; }
+                            TcpClient c = srv.AcceptTcpClient();
+                            string ip = "Telemovel";
+                            try { ip = ((IPEndPoint)c.Client.RemoteEndPoint).Address.ToString(); } catch { }
+                            form.AttachConnection(c, ip);
+                        }
+                    }
+                    catch { }
+                });
+                acceptThread.IsBackground = true;
+                acceptThread.Start();
+                form.FormClosing += delegate { running = false; try { srv.Stop(); } catch { } Application.ExitThread(); };
+                Application.Run(form);
+            });
+            uiThread.SetApartmentState(ApartmentState.STA);
+            uiThread.Start();
+            uiThread.Join();
+        }
+
+        public static void RunTray(string connectIp, int port, int videoPort, int micPort, string contentMode, string pcName, string pin, bool micMode, string scriptDir)
         {
             NativeWindowHelper.EnableDpiAwareness();
             NativeWindowHelper.HideConsole();
@@ -1625,8 +2979,10 @@ namespace AudioBridgeWin
                 ConnectTargets = connectIp ?? "",
                 Port = port,
                 VideoPort = videoPort,
+                MicPort = micPort,
                 ContentMode = ParseContentMode(contentMode),
                 PcName = pcName,
+                RoomPin = pin ?? "",
                 ScriptDirectory = scriptDir ?? "",
                 Mode = micMode ? BridgeMode.PhoneMicToPc : BridgeMode.PcToPhones
             };
@@ -1643,7 +2999,7 @@ namespace AudioBridgeWin
             uiThread.Join();
         }
 
-        public static void RunConsole(string connectIp, int port, int videoPort, string contentMode, string pcName, bool micMode, string scriptDir)
+        public static void RunConsole(string connectIp, int port, int videoPort, int micPort, string contentMode, string pcName, string pin, bool micMode, string scriptDir)
         {
             NativeWindowHelper.EnableDpiAwareness();
             var engine = new AudioBridgeEngine
@@ -1651,8 +3007,10 @@ namespace AudioBridgeWin
                 ConnectTargets = connectIp ?? "",
                 Port = port,
                 VideoPort = videoPort,
+                MicPort = micPort,
                 ContentMode = ParseContentMode(contentMode),
                 PcName = pcName,
+                RoomPin = pin ?? "",
                 ScriptDirectory = scriptDir ?? "",
                 Mode = micMode ? BridgeMode.PhoneMicToPc : BridgeMode.PcToPhones
             };
@@ -1678,11 +3036,15 @@ Add-Type -TypeDefinition $csharpCode -ReferencedAssemblies @("System.Windows.For
 $scriptDir = $PSScriptRoot
 if ([string]::IsNullOrEmpty($scriptDir)) { $scriptDir = (Get-Location).Path }
 
-if ($NoTray) {
+if ($TvMode) {
+    [AudioBridgeWin.ProgramRunner]::RunTvMode($Pin, $scriptDir)
+} elseif ($ReceiveScreen) {
+    [AudioBridgeWin.ProgramRunner]::RunReceiveScreen($VideoPort, $scriptDir)
+} elseif ($NoTray) {
     $ips = [AudioBridgeWin.AudioBridgeEngine]::GetLocalIPv4Addresses()
     Write-Host ""
-    Write-Host "SinalLivre PC (Modo Consola | Conteudo: $Content) | IP(s): $($ips -join ', ') | Audio: $Port | Video: $VideoPort" -ForegroundColor Cyan
-    [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $VideoPort, $Content, $Name, $MicMode.IsPresent, $scriptDir)
+    Write-Host "SinalLivre PC (Modo Consola | Conteudo: $Content) | IP(s): $($ips -join ', ') | Audio: $Port | Video: $VideoPort | Mic: $MicPort" -ForegroundColor Cyan
+    [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $VideoPort, $MicPort, $Content, $Name, $Pin, $MicMode.IsPresent, $scriptDir)
 } else {
-    [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $VideoPort, $Content, $Name, $MicMode.IsPresent, $scriptDir)
+    [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $VideoPort, $MicPort, $Content, $Name, $Pin, $MicMode.IsPresent, $scriptDir)
 }

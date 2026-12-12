@@ -27,12 +27,14 @@ DESKTOP_FILENAME="audiobridge.desktop"
 
 PORT="${PORT:-5000}"
 VIDEO_PORT="${VIDEO_PORT:-5002}"
+PC_MIC_PORT="${PC_MIC_PORT:-5004}"
 BEACON_PORT=5001
 PC_NAME="$(hostname 2>/dev/null || echo 'Linux-PC')"
 MODE="serve"
 CONTENT_MODE="audio"
 CONNECT_IPS=""
 CUSTOM_DEVICE=""
+ROOM_PIN=""
 
 # Garante ligação correcta ao servidor PulseAudio/PipeWire mesmo quando aberto por ícone gráfico
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -47,14 +49,17 @@ Uso: $0 [OPÇÃO]
 
 Modos de execução:
   (sem argumentos)      PC -> Telemóvel(is) no terminal (Descoberta na aba Canais)
-  --gui                 Abre a interface gráfica com selector Áudio/Vídeo e Reload de IP
+  --gui                 Abre a interface gráfica com selector Áudio/Vídeo, Ecrã do Telemóvel e Modo TV
+  --tv                  Abre directamente o Modo TV (Monitorizar vários PCs na rede)
+  --receive-screen      Abre o visor do ecrã do telemóvel com controlo remoto (porta vídeo $VIDEO_PORT)
   --interactive         Menu interactivo no terminal com opção de Reload de IP e Conteúdo
   --connect IP1,IP2     Envia áudio directamente para os IPs indicados
-  --mic                 Usa o telemóvel como microfone sem fios no PC
+  --mic                 Recebe áudio do telemóvel (Altifalantes + Microfone virtual AudioBridge_Microfone)
   --audio               Transmite só áudio do PC (padrão)
   --audio-video         Transmite áudio + vídeo (ecrã do PC via ffmpeg)
   --video               Transmite só vídeo (ecrã do PC via ffmpeg)
   --content MODO        Define o conteúdo: audio, audio_video ou video
+  --pin CÓDIGO          Define um PIN opcional de sala para proteger a visualização no Modo TV
   --device FONTE        Define manualmente a saída (sink) ou fonte monitor PulseAudio/PipeWire
   --port PORTA          Porta TCP/UDP de áudio (padrão: 5000)
   --video-port PORTA    Porta TCP de vídeo (padrão: 5002)
@@ -75,6 +80,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --gui)
             MODE="gui"
+            shift
+            ;;
+        --tv)
+            MODE="tv"
+            shift
+            ;;
+        --receive-screen)
+            MODE="receive_screen"
             shift
             ;;
         --interactive)
@@ -115,6 +128,10 @@ while [[ $# -gt 0 ]]; do
                     exit 1
                     ;;
             esac
+            shift 2
+            ;;
+        --pin)
+            ROOM_PIN="${2:-}"
             shift 2
             ;;
         --connect)
@@ -277,8 +294,12 @@ fi
 
 SINK_MOD_ID=""
 SRC_MOD_ID=""
+LOOPBACK_MOD_ID=""
 
 cleanup() {
+    if [[ -n "$LOOPBACK_MOD_ID" ]]; then
+        LC_ALL=C pactl unload-module "$LOOPBACK_MOD_ID" >/dev/null 2>&1 || true
+    fi
     if [[ -n "$SRC_MOD_ID" ]]; then
         LC_ALL=C pactl unload-module "$SRC_MOD_ID" >/dev/null 2>&1 || true
     fi
@@ -439,7 +460,7 @@ resolve_monitor_source() {
     return 1
 }
 
-if [[ "$MODE" == "gui" || "$MODE" == "interactive" || ( "$MODE" == "serve" && "$CONTENT_MODE" != "audio" ) ]]; then
+if [[ "$MODE" == "gui" || "$MODE" == "interactive" || "$MODE" == "tv" || "$MODE" == "receive_screen" || ( "$MODE" == "serve" && "$CONTENT_MODE" != "audio" ) ]]; then
     LAUNCH_PY_MODE="$MODE"
     if [[ "$MODE" == "serve" ]]; then
         LAUNCH_PY_MODE="cli"
@@ -466,11 +487,13 @@ if [[ "$MODE" == "gui" || "$MODE" == "interactive" || ( "$MODE" == "serve" && "$
         fi
     fi
 
-    python3 /dev/fd/3 "$LAUNCH_PY_MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" "$VIDEO_PORT" "$CONTENT_MODE" 3<<'PYEOF'
+    python3 /dev/fd/3 "$LAUNCH_PY_MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" "$VIDEO_PORT" "$CONTENT_MODE" "$PC_MIC_PORT" "$ROOM_PIN" 3<<'PYEOF'
 import ipaddress
+import json
 import os
 import queue
 import re
+import select
 import shutil
 import socket
 import struct
@@ -491,6 +514,8 @@ default_video_port = int(sys.argv[9])
 initial_content = sys.argv[10].strip() if len(sys.argv) > 10 else "audio"
 if initial_content not in ("audio", "audio_video", "video"):
     initial_content = "audio"
+default_pc_mic_port = int(sys.argv[11]) if len(sys.argv) > 11 else 5004
+initial_pin = sys.argv[12].strip() if len(sys.argv) > 12 else ""
 
 
 def pulse_env():
@@ -711,33 +736,41 @@ def find_annexb_start_code(data, offset):
 
 
 class LinuxAudioBridgeEngine:
-    def __init__(self, on_update=None, on_log=None):
+    def __init__(self, on_update=None, on_log=None, on_phone_screen=None):
         self.mode = "serve"  # "serve" ou "mic"
         self.content_mode = initial_content  # "audio", "audio_video", "video"
+        self.mic_output_mode = "both"  # "both", "speakers", "virtual_mic"
         self.port = default_port
         self.video_port = default_video_port
+        self.pc_mic_port = default_pc_mic_port
         self.pc_name = pc_name
+        self.room_pin = initial_pin
         self.connect_ips = initial_connect
         self.selected_sink = initial_device
         self.running = False
 
         self.on_update = on_update
         self.on_log = on_log
+        self.on_phone_screen = on_phone_screen
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._beacon_wake = threading.Event()
         self._clients = []
         self._video_clients = []
+        self._pc_mic_clients = []
         self._latest_sps = None
         self._latest_pps = None
         self._threads = []
         self._proc = None
         self._video_proc = None
+        self._pc_mic_proc = None
         self._sock = None
         self._video_sock = None
+        self._pc_mic_sock = None
         self._sink_mod_id = None
         self._src_mod_id = None
+        self._loopback_mod_id = None
         self._last_error = ""
 
         self.interfaces = get_network_interfaces()
@@ -889,7 +922,7 @@ class LinuxAudioBridgeEngine:
         self._beacon_wake.set()
         self.running = False
 
-        for s_attr in ("_sock", "_video_sock"):
+        for s_attr in ("_sock", "_video_sock", "_pc_mic_sock"):
             sock = getattr(self, s_attr, None)
             if sock is not None:
                 try:
@@ -898,7 +931,7 @@ class LinuxAudioBridgeEngine:
                     pass
                 setattr(self, s_attr, None)
 
-        for p_attr in ("_proc", "_video_proc"):
+        for p_attr in ("_proc", "_video_proc", "_pc_mic_proc"):
             proc = getattr(self, p_attr, None)
             if proc is not None:
                 try:
@@ -920,6 +953,7 @@ class LinuxAudioBridgeEngine:
         with self._lock:
             self._clients.clear()
             self._video_clients.clear()
+            self._pc_mic_clients.clear()
             self._latest_sps = None
             self._latest_pps = None
 
@@ -927,21 +961,51 @@ class LinuxAudioBridgeEngine:
 
     def _unload_virtual_mic(self):
         env = pulse_env()
-        for mod_id in (self._src_mod_id, self._sink_mod_id):
+        for mod_id in (self._loopback_mod_id, self._src_mod_id, self._sink_mod_id):
             if mod_id:
                 try:
                     subprocess.call(["pactl", "unload-module", str(mod_id)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
                 except Exception:
                     pass
+        self._loopback_mod_id = None
         self._src_mod_id = None
         self._sink_mod_id = None
+
+    def _verify_pin_handshake(self, conn):
+        pin = (self.room_pin or "").strip()
+        if not pin:
+            return True
+        try:
+            conn.settimeout(0.9)
+            buf = bytearray()
+            while len(buf) < 64:
+                b = conn.recv(1)
+                if not b or b == b"\n":
+                    break
+                if b != b"\r":
+                    buf.extend(b)
+            line = buf.decode("utf-8", errors="ignore").strip()
+            if line == ("PIN:" + pin):
+                return True
+            try:
+                conn.sendall(b"ERR:PIN\n")
+            except OSError:
+                pass
+            return False
+        except OSError:
+            try:
+                conn.sendall(b"ERR:PIN\n")
+            except OSError:
+                pass
+            return False
 
     def _beacon_loop(self, prefix):
         while not self._stop_event.is_set():
             if prefix == "AUDIOBRIDGE_PC":
-                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.beacon_media_tag()}|{self.video_port}"
+                pin_flag = 1 if (self.room_pin or "").strip() else 0
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.beacon_media_tag()}|{self.video_port}|{self.pc_mic_port}|{pin_flag}"
             else:
-                raw_msg = f"{prefix}|{self.pc_name}|{self.port}"
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.video_port}"
             msg = raw_msg.encode("utf-8")
             ifaces = self.interfaces or get_network_interfaces()
             for _, local_ip, brd in ifaces:
@@ -988,11 +1052,125 @@ class LinuxAudioBridgeEngine:
             return False
 
         if not targets:
+            self._setup_pc_mic_server()
             self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC",), daemon=True))
 
         for t in self._threads:
             t.start()
         return True
+
+    def _setup_pc_mic_server(self):
+        # Servidor sob demanda na porta 5004 para Modo TV (só captura o microfone do PC quando há supervisor ligado)
+        env = pulse_env()
+
+        def ensure_mic_proc():
+            if self._pc_mic_proc is not None and self._pc_mic_proc.poll() is None:
+                return
+            cmd = ["parec", "--format=s16le", "--rate=44100", "--channels=2", "--latency-msec=20"]
+            if supports_process_time("parec", env):
+                cmd.append("--process-time-msec=10")
+            cmd.extend(["-d", "@DEFAULT_SOURCE@"])
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=env)
+                self._pc_mic_proc = proc
+            except Exception:
+                return
+
+            def mic_reader():
+                stdout_fd = proc.stdout.fileno()
+                leftover = b""
+                while not self._stop_event.is_set() and proc.poll() is None:
+                    with self._lock:
+                        has_clients = len(self._pc_mic_clients) > 0
+                    if not has_clients:
+                        break
+                    try:
+                        chunk = os.read(stdout_fd, 1764)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    data = leftover + chunk
+                    aligned = len(data) - (len(data) % 4)
+                    if aligned > 0:
+                        with self._lock:
+                            snap = list(self._pc_mic_clients)
+                        for q in snap:
+                            if q.full():
+                                try:
+                                    q.get_nowait()
+                                except queue.Empty:
+                                    pass
+                            try:
+                                q.put_nowait(data[:aligned])
+                            except queue.Full:
+                                pass
+                    leftover = data[aligned:]
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                if self._pc_mic_proc is proc:
+                    self._pc_mic_proc = None
+
+            threading.Thread(target=mic_reader, daemon=True).start()
+
+        def serve_mic_client(conn, addr):
+            if not self._verify_pin_handshake(conn):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
+            q = queue.Queue(maxsize=4)
+            with self._lock:
+                self._pc_mic_clients.append(q)
+                ensure_mic_proc()
+            self._log(f"[+] Monitorização áudio (Mic PC): {addr[0]}")
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.settimeout(1.5)
+                while not self._stop_event.is_set():
+                    try:
+                        conn.sendall(q.get(timeout=0.4))
+                    except queue.Empty:
+                        continue
+            except OSError:
+                pass
+            finally:
+                with self._lock:
+                    if q in self._pc_mic_clients:
+                        self._pc_mic_clients.remove(q)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def mic_tcp_server():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("0.0.0.0", self.pc_mic_port))
+                srv.listen(4)
+                srv.settimeout(0.8)
+                self._pc_mic_sock = srv
+                while not self._stop_event.is_set():
+                    try:
+                        conn, addr = srv.accept()
+                        threading.Thread(target=serve_mic_client, args=(conn, addr), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+            except OSError:
+                pass
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+
+        self._threads.append(threading.Thread(target=mic_tcp_server, daemon=True))
 
     def _setup_audio_capture(self, targets):
         monitor_src = resolve_monitor_for_sink(self.selected_sink)
@@ -1050,7 +1228,13 @@ class LinuxAudioBridgeEngine:
                         self._emit_update()
 
         def serve_client(conn, addr):
-            self._log(f"[+] Telemóvel ligado (áudio): {addr[0]}:{addr[1]}")
+            if not self._verify_pin_handshake(conn):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
+            self._log(f"[+] Dispositivo ligado (áudio): {addr[0]}:{addr[1]}")
             q = self._add_client()
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1070,7 +1254,7 @@ class LinuxAudioBridgeEngine:
                     conn.close()
                 except OSError:
                     pass
-                self._log(f"[-] Telemóvel desligado (áudio): {addr[0]}")
+                self._log(f"[-] Dispositivo desligado (áudio): {addr[0]}")
 
         def tcp_server():
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1409,7 +1593,13 @@ class LinuxAudioBridgeEngine:
                         self._emit_update()
 
         def serve_video_client(conn, addr):
-            self._log(f"[+] Telemóvel ligado (vídeo): {addr[0]}:{addr[1]}")
+            if not self._verify_pin_handshake(conn):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
+            self._log(f"[+] Dispositivo ligado (vídeo): {addr[0]}:{addr[1]}")
             q = self._add_video_client()
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1429,7 +1619,7 @@ class LinuxAudioBridgeEngine:
                     conn.close()
                 except OSError:
                     pass
-                self._log(f"[-] Telemóvel desligado (vídeo): {addr[0]}")
+                self._log(f"[-] Dispositivo desligado (vídeo): {addr[0]}")
 
         def video_tcp_server():
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1469,42 +1659,71 @@ class LinuxAudioBridgeEngine:
 
     def _start_mic_mode(self):
         env = pulse_env()
-        try:
-            self._sink_mod_id = subprocess.check_output(
-                [
-                    "pactl", "load-module", "module-null-sink",
-                    "sink_name=AudioBridge_VirtualMic_Sink",
-                    "sink_properties=device.description=AudioBridge_Saida_Interna",
-                ],
-                universal_newlines=True,
-                stderr=subprocess.PIPE,
-                env=env,
-            ).strip()
-        except Exception as exc:
-            self._last_error = f"Não foi possível criar sink virtual: {exc}"
-            self._log(f"[!] {self._last_error}")
-            return False
+        out_mode = self.mic_output_mode if self.mic_output_mode in ("both", "speakers", "virtual_mic") else "both"
+        playback_device = "@DEFAULT_SINK@"
 
-        try:
-            self._src_mod_id = subprocess.check_output(
-                [
-                    "pactl", "load-module", "module-remap-source",
-                    "master=AudioBridge_VirtualMic_Sink.monitor",
-                    "source_name=AudioBridge_VirtualMic",
-                    "source_properties=device.description=AudioBridge_Microfone",
-                ],
-                universal_newlines=True,
-                stderr=subprocess.PIPE,
-                env=env,
-            ).strip()
-            self._log("[✓] Microfone virtual criado: AudioBridge_Microfone")
-        except Exception:
-            self._src_mod_id = None
-            self._log("[✓] Fonte virtual criada: Monitor of AudioBridge_Saida_Interna")
+        if out_mode in ("both", "virtual_mic"):
+            try:
+                self._sink_mod_id = subprocess.check_output(
+                    [
+                        "pactl", "load-module", "module-null-sink",
+                        "sink_name=AudioBridge_VirtualMic_Sink",
+                        "sink_properties=device.description=AudioBridge_Saida_Interna",
+                    ],
+                    universal_newlines=True,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                ).strip()
+                subprocess.call(["pactl", "set-sink-mute", "AudioBridge_VirtualMic_Sink", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                subprocess.call(["pactl", "set-sink-volume", "AudioBridge_VirtualMic_Sink", "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                playback_device = "AudioBridge_VirtualMic_Sink"
+            except Exception as exc:
+                self._last_error = f"Não foi possível criar sink virtual: {exc}"
+                self._log(f"[!] {self._last_error}")
+                return False
+
+            try:
+                self._src_mod_id = subprocess.check_output(
+                    [
+                        "pactl", "load-module", "module-remap-source",
+                        "master=AudioBridge_VirtualMic_Sink.monitor",
+                        "source_name=AudioBridge_VirtualMic",
+                        "source_properties=device.description=AudioBridge_Microfone",
+                    ],
+                    universal_newlines=True,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                ).strip()
+                subprocess.call(["pactl", "set-source-mute", "AudioBridge_VirtualMic", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                subprocess.call(["pactl", "set-source-volume", "AudioBridge_VirtualMic", "100%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+                self._log("[✓] Microfone virtual criado: AudioBridge_Microfone")
+            except Exception:
+                self._src_mod_id = None
+                self._log("[✓] Fonte virtual criada: Monitor of AudioBridge_Saida_Interna")
+
+            if out_mode == "both":
+                try:
+                    self._loopback_mod_id = subprocess.check_output(
+                        [
+                            "pactl", "load-module", "module-loopback",
+                            "source=AudioBridge_VirtualMic_Sink.monitor",
+                            "latency_msec=15",
+                        ],
+                        universal_newlines=True,
+                        stderr=subprocess.DEVNULL,
+                        env=env,
+                    ).strip()
+                    self._log("[✓] Escuta directa activa nos altifalantes + Microfone Virtual")
+                except Exception:
+                    self._loopback_mod_id = None
+                    playback_device = "@DEFAULT_SINK@"
+                    self._log("[i] Loopback indisponível; a reproduzir nos altifalantes padrão.")
+        else:
+            self._log("[✓] Modo Altifalantes: som do telemóvel directo no dispositivo padrão")
 
         pacat_cmd = [
             "pacat", "--playback",
-            "--device=AudioBridge_VirtualMic_Sink",
+            f"--device={playback_device}",
             "--rate=44100", "--channels=2", "--format=s16le", "--latency-msec=20",
         ]
         if supports_process_time("pacat", env):
@@ -1532,21 +1751,33 @@ class LinuxAudioBridgeEngine:
             stdin_fd = proc.stdin.fileno() if proc.stdin else None
             try:
                 sock.bind(("0.0.0.0", self.port))
-                sock.settimeout(0.8)
+                sock.setblocking(False)
                 self._sock = sock
                 while not self._stop_event.is_set():
                     try:
-                        data, _ = sock.recvfrom(8192)
-                        if len(data) > 8 and stdin_fd is not None:
-                            pcm = data[8:]
+                        ready, _, _ = select.select([sock], [], [], 0.25)
+                    except (OSError, ValueError):
+                        break
+                    if not ready:
+                        continue
+                    pkts = []
+                    while not self._stop_event.is_set():
+                        try:
+                            data, _ = sock.recvfrom(8192)
+                            if len(data) > 8:
+                                pkts.append(data)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                    if pkts and stdin_fd is not None:
+                        # Descarta backlog antigo para manter latência <= 40ms
+                        for pkt in pkts[-2:]:
+                            pcm = pkt[8:]
                             aligned = len(pcm) - (len(pcm) % 4)
                             if aligned > 0:
                                 write_all_fd(stdin_fd, pcm[:aligned])
-                    except socket.timeout:
-                        continue
-                    except (OSError, BrokenPipeError):
-                        break
-            except OSError as exc:
+            except (OSError, BrokenPipeError) as exc:
                 if not self._stop_event.is_set():
                     self._last_error = f"Porta UDP {self.port} indisponível: {exc}"
                     self._log(f"[!] {self._last_error}")
@@ -1559,7 +1790,40 @@ class LinuxAudioBridgeEngine:
                 except OSError:
                     pass
 
+        def phone_screen_server():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("0.0.0.0", self.video_port))
+                srv.listen(4)
+                srv.settimeout(0.8)
+                self._video_sock = srv
+                while not self._stop_event.is_set():
+                    try:
+                        conn, addr = srv.accept()
+                        self._log(f"[+] Ecrã do telemóvel ligado: {addr[0]}:{addr[1]}")
+                        if self.on_phone_screen is not None:
+                            self.on_phone_screen(conn, addr)
+                        else:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+            except OSError as exc:
+                self._log(f"[!] Porta vídeo {self.video_port} indisponível para ecrã do telemóvel: {exc}")
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+
         self._threads.append(threading.Thread(target=udp_mic_worker, daemon=True))
+        if self.on_phone_screen is not None:
+            self._threads.append(threading.Thread(target=phone_screen_server, daemon=True))
         self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC_MIC",), daemon=True))
         for t in self._threads:
             t.start()
@@ -1662,6 +1926,885 @@ def run_interactive_cli():
     engine.stop()
 
 
+def recv_exact(sock, n, stop_event=None):
+    buf = bytearray()
+    while len(buf) < n:
+        if stop_event is not None and stop_event.is_set():
+            return None
+        try:
+            chunk = sock.recv(n - len(buf))
+        except socket.timeout:
+            continue
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=""):
+    ffmpeg_proc = None
+    ffmpeg_thread = None
+
+    def close_ffmpeg():
+        nonlocal ffmpeg_proc
+        if ffmpeg_proc is not None:
+            try:
+                if ffmpeg_proc.stdin:
+                    ffmpeg_proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                ffmpeg_proc.terminate()
+                ffmpeg_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    ffmpeg_proc.kill()
+                except Exception:
+                    pass
+            ffmpeg_proc = None
+
+    def start_ffmpeg():
+        nonlocal ffmpeg_proc, ffmpeg_thread
+        if ffmpeg_proc is not None:
+            return True
+        if not shutil.which("ffmpeg"):
+            return False
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-f", "h264", "-i", "pipe:0",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "pipe:1",
+        ]
+        try:
+            ffmpeg_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+        except Exception:
+            ffmpeg_proc = None
+            return False
+
+        def stdout_reader():
+            data_buf = bytearray()
+            out_fd = ffmpeg_proc.stdout.fileno()
+            try:
+                while not stop_event.is_set() and ffmpeg_proc is not None:
+                    chunk = os.read(out_fd, 65536)
+                    if not chunk:
+                        break
+                    data_buf.extend(chunk)
+                    while True:
+                        soi = data_buf.find(b"\xff\xd8")
+                        if soi < 0:
+                            if len(data_buf) > 1048576:
+                                del data_buf[:-2]
+                            break
+                        if soi > 0:
+                            del data_buf[:soi]
+                        eoi = data_buf.find(b"\xff\xd9", 2)
+                        if eoi < 0:
+                            break
+                        jpg = bytes(data_buf[: eoi + 2])
+                        del data_buf[: eoi + 2]
+                        on_jpeg(jpg)
+            except Exception:
+                pass
+
+        ffmpeg_thread = threading.Thread(target=stdout_reader, daemon=True)
+        ffmpeg_thread.start()
+        return True
+
+    try:
+        conn.settimeout(2.0)
+        if pin:
+            conn.sendall(f"PIN:{pin}\n".encode("utf-8"))
+        while not stop_event.is_set():
+            hdr = recv_exact(conn, 8, stop_event)
+            if not hdr:
+                break
+            if hdr == b"ERR:PIN\n":
+                if on_status:
+                    on_status("PIN inválido ou recusado pelo PC.")
+                break
+            magic, length = struct.unpack(">4sI", hdr)
+            if length <= 0 or length > 8 * 1024 * 1024:
+                continue
+            payload = recv_exact(conn, length, stop_event)
+            if payload is None:
+                break
+            if magic == b"ABJP":
+                on_jpeg(payload)
+            elif magic == b"ABH4":
+                if not start_ffmpeg():
+                    if on_status:
+                        on_status("Instale 'ffmpeg' para descodificar H.264 ou aguarde JPEG.")
+                    break
+                try:
+                    ffmpeg_proc.stdin.write(payload)
+                    ffmpeg_proc.stdin.flush()
+                except Exception:
+                    break
+            else:
+                continue
+    except OSError as exc:
+        if not stop_event.is_set() and on_status:
+            on_status(f"Ligação de ecrã terminada: {exc}")
+    finally:
+        close_ffmpeg()
+        if ffmpeg_thread is not None:
+            ffmpeg_thread.join(timeout=0.5)
+
+
+class PhoneScreenViewerWindow:
+    def __init__(self, on_log=None):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+        self.Gtk = Gtk
+        self.Gdk = Gdk
+        self.GdkPixbuf = GdkPixbuf
+        self.GLib = GLib
+        self.on_log = on_log
+
+        self._conn = None
+        self._conn_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._pixbuf = None
+        self._draw_rect = (0, 0, 1, 1)
+        self._press_xy = None
+        self._press_time = 0.0
+        self._remote_active = False
+
+        self.win = Gtk.Window(title="SinalLivre — Ecrã do Telemóvel")
+        self.win.set_default_size(460, 780)
+        self.win.connect("delete-event", self._on_delete)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        root.set_border_width(8)
+        self.win.add(root)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status_lbl = Gtk.Label(xalign=0)
+        self.status_lbl.set_markup("<b>A aguardar partilha de ecrã do telemóvel (TCP)…</b>")
+        top.pack_start(self.status_lbl, True, True, 0)
+        root.pack_start(top, False, False, 0)
+
+        hint_lbl = Gtk.Label(xalign=0)
+        hint_lbl.set_line_wrap(True)
+        hint_lbl.set_markup(
+            "<small>Controlo remoto: clique = Tap, arrastar = Swipe. Requer <i>Acessibilidade → SinalLivre</i> activa no telemóvel (ou ADB).</small>"
+        )
+        root.pack_start(hint_lbl, False, False, 0)
+
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.set_hexpand(True)
+        self.canvas.set_vexpand(True)
+        self.canvas.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.canvas.connect("draw", self._on_draw)
+        self.canvas.connect("button-press-event", self._on_btn_press)
+        self.canvas.connect("button-release-event", self._on_btn_release)
+        root.pack_start(self.canvas, True, True, 0)
+
+        nav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_back = Gtk.Button(label="◀ Voltar")
+        btn_home = Gtk.Button(label="⌂ Início")
+        btn_recents = Gtk.Button(label="▢ Recentes")
+        btn_bs = Gtk.Button(label="⌫")
+        btn_back.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "back"}))
+        btn_home.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "home"}))
+        btn_recents.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "recents"}))
+        btn_bs.connect("clicked", lambda _w: self._send_cmd({"cmd": "backspace"}))
+        nav_row.pack_start(btn_back, True, True, 0)
+        nav_row.pack_start(btn_home, True, True, 0)
+        nav_row.pack_start(btn_recents, True, True, 0)
+        nav_row.pack_start(btn_bs, False, False, 0)
+        root.pack_start(nav_row, False, False, 0)
+
+        txt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.text_entry = Gtk.Entry()
+        self.text_entry.set_placeholder_text("Escrever texto no telemóvel…")
+        self.text_entry.connect("activate", self._on_send_text)
+        btn_send = Gtk.Button(label="Enviar Texto")
+        btn_send.connect("clicked", self._on_send_text)
+        txt_row.pack_start(self.text_entry, True, True, 0)
+        txt_row.pack_start(btn_send, False, False, 0)
+        root.pack_start(txt_row, False, False, 0)
+
+    def show(self):
+        self.win.show_all()
+        self.win.present()
+
+    def _on_delete(self, _w, _ev):
+        self.close_stream()
+        self.win.hide()
+        return True
+
+    def close_stream(self):
+        self._stop_event.set()
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except OSError:
+                    pass
+                self._conn = None
+
+    def attach_connection(self, conn, addr):
+        self.close_stream()
+        self._stop_event.clear()
+        with self._conn_lock:
+            self._conn = conn
+        has_ff = shutil.which("ffmpeg") is not None
+        caps_line = b"CAPS:H264\n" if has_ff else b"CAPS:JPEG\n"
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.sendall(caps_line)
+        except OSError:
+            pass
+        self.GLib.idle_add(self.show)
+        self.GLib.idle_add(
+            self.status_lbl.set_markup,
+            f"<span foreground='#16A34A'><b>● Ecrã ligado: {self.GLib.markup_escape_text(addr[0])}</b></span>",
+        )
+
+        def worker():
+            def on_jpg(jpg):
+                try:
+                    loader = self.GdkPixbuf.PixbufLoader.new_with_type("jpeg")
+                    loader.write(jpg)
+                    loader.close()
+                    pb = loader.get_pixbuf()
+                    if pb is not None:
+                        def _update():
+                            self._pixbuf = pb
+                            self.canvas.queue_draw()
+                            return False
+                        self.GLib.idle_add(_update)
+                except Exception:
+                    pass
+
+            def on_err(msg):
+                self.GLib.idle_add(
+                    self.status_lbl.set_markup,
+                    f"<span foreground='#6B7280'><b>○ {self.GLib.markup_escape_text(msg)}</b></span>",
+                )
+
+            decode_video_stream_to_jpegs(conn, self._stop_event, on_jpg, on_status=on_err)
+            self.GLib.idle_add(
+                self.status_lbl.set_markup,
+                "<span foreground='#6B7280'><b>○ Partilha terminada (a aguardar ligação)</b></span>",
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _send_cmd(self, payload):
+        line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._conn_lock:
+            conn = self._conn
+            if conn is None:
+                return
+            try:
+                conn.sendall(line)
+            except OSError:
+                pass
+
+    def _on_send_text(self, _w=None):
+        txt = self.text_entry.get_text()
+        if not txt:
+            return
+        self._send_cmd({"cmd": "text", "value": txt})
+        self.text_entry.set_text("")
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = max(1, alloc.width), max(1, alloc.height)
+        cr.set_source_rgb(0.06, 0.08, 0.11)
+        cr.paint()
+        pb = self._pixbuf
+        if pb is None:
+            return False
+        iw, ih = pb.get_width(), pb.get_height()
+        if iw <= 0 or ih <= 0:
+            return False
+        scale = min(w / float(iw), h / float(ih))
+        dw = max(1, int(iw * scale))
+        dh = max(1, int(ih * scale))
+        dx = (w - dw) // 2
+        dy = (h - dh) // 2
+        self._draw_rect = (dx, dy, dw, dh)
+        scaled = pb.scale_simple(dw, dh, self.GdkPixbuf.InterpType.BILINEAR)
+        if scaled is not None:
+            self.Gdk.cairo_set_source_pixbuf(cr, scaled, dx, dy)
+            cr.paint()
+        return False
+
+    def _to_norm(self, x, y):
+        dx, dy, dw, dh = self._draw_rect
+        nx = max(0.0, min(1.0, (x - dx) / float(max(1, dw))))
+        ny = max(0.0, min(1.0, (y - dy) / float(max(1, dh))))
+        return nx, ny
+
+    def _on_btn_press(self, _w, ev):
+        if ev.button != 1:
+            return False
+        self._press_xy = (ev.x, ev.y)
+        self._press_time = time.time()
+        return True
+
+    def _on_btn_release(self, _w, ev):
+        if ev.button != 1 or self._press_xy is None:
+            return False
+        x0, y0 = self._press_xy
+        self._press_xy = None
+        dist = ((ev.x - x0) ** 2 + (ev.y - y0) ** 2) ** 0.5
+        nx1, ny1 = self._to_norm(x0, y0)
+        if dist < 14.0:
+            self._send_cmd({"cmd": "tap", "x": round(nx1, 4), "y": round(ny1, 4)})
+        else:
+            nx2, ny2 = self._to_norm(ev.x, ev.y)
+            dur_ms = max(120, min(900, int((time.time() - self._press_time) * 1000)))
+            self._send_cmd({
+                "cmd": "swipe",
+                "x1": round(nx1, 4), "y1": round(ny1, 4),
+                "x2": round(nx2, 4), "y2": round(ny2, 4),
+                "ms": dur_ms,
+            })
+        return True
+
+
+class ClassroomTvWindow:
+    """Modo TV (Monitorização de Sala / Provas Práticas — PC -> PC)."""
+    def __init__(self, initial_pin="", standalone=False):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
+
+        self.Gtk = Gtk
+        self.Gdk = Gdk
+        self.GdkPixbuf = GdkPixbuf
+        self.GLib = GLib
+        self.standalone = standalone
+
+        self._devices = {}  # key=(ip, video_port) -> dict
+        self._ordered_keys = []
+        self._selected_key = None
+        self._audio_mode = "mute"  # "mute", "system", "mic"
+        self._stream_stop = threading.Event()
+        self._audio_stop = threading.Event()
+        self._video_sock = None
+        self._audio_sock = None
+        self._pacat_proc = None
+        self._pixbuf = None
+        self._latest_jpg = None
+        self._discovery_stop = threading.Event()
+        self._is_fullscreen = False
+
+        self.win = Gtk.Window(title="SinalLivre — Modo TV (Monitorização de Sala)")
+        self.win.set_default_size(1060, 680)
+        self.win.connect("delete-event", self._on_delete)
+        self.win.connect("key-press-event", self._on_key_press)
+
+        main_hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        main_hbox.set_border_width(10)
+        self.win.add(main_hbox)
+
+        # Barra lateral esquerda: Lista de PCs + ligação manual + PIN
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        side.set_size_request(280, -1)
+        main_hbox.pack_start(side, False, True, 0)
+
+        side_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup("<b>Computadores na Rede</b>")
+        side_hdr.pack_start(lbl, True, True, 0)
+        btn_refresh = Gtk.Button(label="↻")
+        btn_refresh.set_tooltip_text("Limpar e redescobrir computadores")
+        btn_refresh.connect("clicked", self._clear_and_refresh)
+        side_hdr.pack_start(btn_refresh, False, False, 0)
+        side.pack_start(side_hdr, False, False, 0)
+
+        pin_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pin_row.pack_start(Gtk.Label(label="PIN:", xalign=0), False, False, 0)
+        self.pin_entry = Gtk.Entry()
+        self.pin_entry.set_placeholder_text("Opcional (se a sala exigir)")
+        self.pin_entry.set_text(initial_pin)
+        pin_row.pack_start(self.pin_entry, True, True, 0)
+        side.pack_start(pin_row, False, False, 0)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.dev_list = Gtk.ListBox()
+        self.dev_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.dev_list.connect("row-selected", self._on_row_selected)
+        scroll.add(self.dev_list)
+        side.pack_start(scroll, True, True, 0)
+
+        manual_frame = Gtk.Frame(label=" Ligação Manual ")
+        man_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        man_box.set_border_width(8)
+        manual_frame.add(man_box)
+        self.manual_ip = Gtk.Entry()
+        self.manual_ip.set_placeholder_text("IP do aluno (ex: 192.168.1.50)")
+        man_box.pack_start(self.manual_ip, False, False, 0)
+        btn_add_manual = Gtk.Button(label="Abrir Ecrã por IP")
+        btn_add_manual.connect("clicked", self._on_manual_connect)
+        man_box.pack_start(btn_add_manual, False, False, 0)
+        side.pack_start(manual_frame, False, False, 0)
+
+        # Painel direito: Controlos TV + Ecrã em directo
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        main_hbox.pack_start(right, True, True, 0)
+
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.btn_prev = Gtk.Button(label="◀ Anterior")
+        self.btn_next = Gtk.Button(label="Seguinte ▶")
+        self.btn_prev.connect("clicked", lambda _w: self._zap(-1))
+        self.btn_next.connect("clicked", lambda _w: self._zap(+1))
+
+        self.active_lbl = Gtk.Label(xalign=0)
+        self.active_lbl.set_markup("<b>Nenhum computador seleccionado</b>")
+
+        self.audio_combo = Gtk.ComboBoxText()
+        self.audio_combo.append("mute", "🔇 Silêncio")
+        self.audio_combo.append("system", "🔊 Áudio PC (5000)")
+        self.audio_combo.append("mic", "🎤 Mic PC (5004)")
+        self.audio_combo.set_active_id("mute")
+        self.audio_combo.connect("changed", self._on_audio_changed)
+
+        btn_snap = Gtk.Button(label="📷 Captura")
+        btn_snap.set_tooltip_text("Guardar imagem do ecrã actual")
+        btn_snap.connect("clicked", self._save_snapshot)
+
+        btn_fs = Gtk.Button(label="⛶ Ecrã Inteiro")
+        btn_fs.connect("clicked", self._toggle_fullscreen)
+
+        top_bar.pack_start(self.btn_prev, False, False, 0)
+        top_bar.pack_start(self.btn_next, False, False, 0)
+        top_bar.pack_start(self.active_lbl, True, True, 8)
+        top_bar.pack_start(self.audio_combo, False, False, 0)
+        top_bar.pack_start(btn_snap, False, False, 0)
+        top_bar.pack_start(btn_fs, False, False, 0)
+        right.pack_start(top_bar, False, False, 0)
+
+        self.tv_canvas = Gtk.DrawingArea()
+        self.tv_canvas.set_hexpand(True)
+        self.tv_canvas.set_vexpand(True)
+        self.tv_canvas.connect("draw", self._on_draw)
+        right.pack_start(self.tv_canvas, True, True, 0)
+
+        self.status_bar = Gtk.Label(xalign=0)
+        self.status_bar.set_markup("<small>À escuta de computadores na rede local (UDP 5001)… Use ◀ / ▶ ou setas do teclado para alternar.</small>")
+        right.pack_start(self.status_bar, False, False, 0)
+
+    def show(self):
+        self._start_discovery()
+        self.GLib.timeout_add(1500, self._prune_stale)
+        self.win.show_all()
+        self.win.present()
+
+    def _on_delete(self, _w, _ev):
+        self._stop_streams()
+        self._discovery_stop.set()
+        if self.standalone:
+            self.Gtk.main_quit()
+        else:
+            self.win.hide()
+        return True
+
+    def _toggle_fullscreen(self, _w=None):
+        if self._is_fullscreen:
+            self.win.unfullscreen()
+            self._is_fullscreen = False
+        else:
+            self.win.fullscreen()
+            self._is_fullscreen = True
+
+    def _on_key_press(self, _w, ev):
+        focus = self.win.get_focus()
+        if isinstance(focus, self.Gtk.Entry):
+            return False
+        keyval = ev.keyval
+        if keyval == self.Gdk.KEY_Left:
+            self._zap(-1)
+            return True
+        if keyval == self.Gdk.KEY_Right:
+            self._zap(+1)
+            return True
+        if keyval == self.Gdk.KEY_Escape and self._is_fullscreen:
+            self._toggle_fullscreen()
+            return True
+        return False
+
+    def _start_discovery(self):
+        if hasattr(self, "_disc_thread") and self._disc_thread.is_alive():
+            return
+        self._discovery_stop.clear()
+
+        def listen():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except Exception:
+                pass
+            try:
+                sock.bind(("0.0.0.0", beacon_port))
+                sock.settimeout(0.8)
+            except OSError as exc:
+                self.GLib.idle_add(self.status_bar.set_text, f"Aviso descoberta UDP {beacon_port}: {exc}")
+                return
+            try:
+                while not self._discovery_stop.is_set():
+                    try:
+                        data, addr = sock.recvfrom(1024)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    msg = data.decode("utf-8", errors="ignore").strip()
+                    parts = msg.split("|")
+                    if len(parts) < 3 or parts[0] != "AUDIOBRIDGE_PC":
+                        continue
+                    name = parts[1].strip() or addr[0]
+                    audio_port = int(parts[2]) if parts[2].isdigit() else 5000
+                    media_tag = parts[3].strip() if len(parts) >= 4 else "AUDIO"
+                    video_port = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 5002
+                    mic_port = int(parts[5]) if len(parts) >= 6 and parts[5].isdigit() else 5004
+                    pin_req = (parts[6].strip() == "1") if len(parts) >= 7 else False
+                    ip = addr[0]
+                    self.GLib.idle_add(
+                        self._upsert_device,
+                        ip, name, audio_port, media_tag, video_port, mic_port, pin_req,
+                    )
+            finally:
+                sock.close()
+
+        self._disc_thread = threading.Thread(target=listen, daemon=True)
+        self._disc_thread.start()
+
+    def _upsert_device(self, ip, name, audio_port, media_tag, video_port, mic_port, pin_req):
+        key = (ip, video_port)
+        is_new = key not in self._devices
+        self._devices[key] = {
+            "ip": ip,
+            "name": name,
+            "audio_port": audio_port,
+            "media_tag": media_tag,
+            "video_port": video_port,
+            "mic_port": mic_port,
+            "pin_req": pin_req,
+            "last_seen": time.time(),
+        }
+        if is_new:
+            self._rebuild_list()
+        return False
+
+    def _prune_stale(self):
+        if self._discovery_stop.is_set():
+            return False
+        now = time.time()
+        stale = [k for k, d in self._devices.items() if now - d["last_seen"] > 12.0]
+        if stale:
+            for k in stale:
+                self._devices.pop(k, None)
+            self._rebuild_list()
+        return True
+
+    def _clear_and_refresh(self, _w=None):
+        self._devices.clear()
+        self._rebuild_list()
+
+    def _rebuild_list(self):
+        for child in self.dev_list.get_children():
+            self.dev_list.remove(child)
+        self._ordered_keys = sorted(self._devices.keys(), key=lambda k: self._devices[k]["name"].lower())
+        sel_row = None
+        for k in self._ordered_keys:
+            d = self._devices[k]
+            row = self.Gtk.ListBoxRow()
+            row._device_key = k
+            lock_txt = " 🔒" if d["pin_req"] else ""
+            has_vid = "📺" if "VIDEO" in d["media_tag"] else "🔊"
+            lbl = self.Gtk.Label(xalign=0)
+            lbl.set_padding(8, 6)
+            lbl.set_markup(
+                f"<b>{has_vid} {self.GLib.markup_escape_text(d['name'])}{lock_txt}</b>\n"
+                f"<small>{self.GLib.markup_escape_text(d['ip'])} · {self.GLib.markup_escape_text(d['media_tag'])}</small>"
+            )
+            row.add(lbl)
+            self.dev_list.add(row)
+            if k == self._selected_key:
+                sel_row = row
+        self.dev_list.show_all()
+        if sel_row is not None:
+            self.dev_list.select_row(sel_row)
+
+    def _on_row_selected(self, _lb, row):
+        if row is None:
+            return
+        key = getattr(row, "_device_key", None)
+        if key and key != self._selected_key:
+            self._connect_device(key)
+
+    def _on_manual_connect(self, _w=None):
+        ip = self.manual_ip.get_text().strip()
+        if not ip:
+            return
+        key = (ip, 5002)
+        self._devices[key] = {
+            "ip": ip, "name": ip, "audio_port": 5000,
+            "media_tag": "AUDIO_VIDEO", "video_port": 5002,
+            "mic_port": 5004, "pin_req": False, "last_seen": time.time(),
+        }
+        self._rebuild_list()
+        self._connect_device(key)
+
+    def _zap(self, delta):
+        if not self._ordered_keys:
+            return
+        if self._selected_key not in self._ordered_keys:
+            idx = 0
+        else:
+            idx = (self._ordered_keys.index(self._selected_key) + delta) % len(self._ordered_keys)
+        self._connect_device(self._ordered_keys[idx])
+        self._rebuild_list()
+
+    def _stop_streams(self):
+        self._stream_stop.set()
+        self._audio_stop.set()
+        for attr in ("_video_sock", "_audio_sock"):
+            s = getattr(self, attr, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+        if self._pacat_proc is not None:
+            try:
+                self._pacat_proc.terminate()
+                self._pacat_proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    self._pacat_proc.kill()
+                except Exception:
+                    pass
+            self._pacat_proc = None
+
+    def _connect_device(self, key):
+        dev = self._devices.get(key)
+        if not dev:
+            return
+        self._stop_streams()
+        self._selected_key = key
+        self._pixbuf = None
+        self._latest_jpg = None
+        self.tv_canvas.queue_draw()
+        self.active_lbl.set_markup(
+            f"<b>{self.GLib.markup_escape_text(dev['name'])}</b> <small>({self.GLib.markup_escape_text(dev['ip'])})</small>"
+        )
+        self._start_video_stream(dev)
+        self._start_audio_stream(dev)
+
+    def _start_video_stream(self, dev):
+        self._stream_stop.clear()
+        pin = self.pin_entry.get_text().strip()
+
+        def worker():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._video_sock = sock
+            try:
+                sock.settimeout(4.0)
+                sock.connect((dev["ip"], dev["video_port"]))
+                self.GLib.idle_add(self.status_bar.set_text, f"Ligado ao ecrã de {dev['name']} ({dev['ip']}:{dev['video_port']})")
+            except OSError as exc:
+                self.GLib.idle_add(self.status_bar.set_text, f"Sem vídeo em {dev['ip']}:{dev['video_port']} ({exc})")
+                sock.close()
+                return
+
+            def on_jpg(jpg):
+                self._latest_jpg = jpg
+                try:
+                    loader = self.GdkPixbuf.PixbufLoader.new_with_type("jpeg")
+                    loader.write(jpg)
+                    loader.close()
+                    pb = loader.get_pixbuf()
+                    if pb is not None:
+                        def _ui():
+                            self._pixbuf = pb
+                            self.tv_canvas.queue_draw()
+                            return False
+                        self.GLib.idle_add(_ui)
+                except Exception:
+                    pass
+
+            def on_err(msg):
+                self.GLib.idle_add(self.status_bar.set_text, msg)
+
+            decode_video_stream_to_jpegs(sock, self._stream_stop, on_jpg, on_status=on_err, pin=pin)
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_audio_changed(self, _w):
+        self._audio_mode = self.audio_combo.get_active_id() or "mute"
+        self._audio_stop.set()
+        if self._audio_sock is not None:
+            try:
+                self._audio_sock.close()
+            except OSError:
+                pass
+            self._audio_sock = None
+        if self._pacat_proc is not None:
+            try:
+                self._pacat_proc.terminate()
+            except Exception:
+                pass
+            self._pacat_proc = None
+        if self._selected_key and self._selected_key in self._devices:
+            self._start_audio_stream(self._devices[self._selected_key])
+
+    def _start_audio_stream(self, dev):
+        mode = self.audio_combo.get_active_id() or "mute"
+        if mode == "mute":
+            return
+        self._audio_stop.clear()
+        pin = self.pin_entry.get_text().strip()
+        target_port = dev["mic_port"] if mode == "mic" else dev["audio_port"]
+
+        def worker():
+            env = pulse_env()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._audio_sock = sock
+            try:
+                sock.settimeout(4.0)
+                sock.connect((dev["ip"], target_port))
+                if pin:
+                    sock.sendall(f"PIN:{pin}\n".encode("utf-8"))
+                sock.settimeout(2.0)
+                cmd = ["pacat", "--playback", "--rate=44100", "--channels=2", "--format=s16le", "--latency-msec=25"]
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=env)
+                self._pacat_proc = proc
+                stdin_fd = proc.stdin.fileno()
+                checked_pin = False
+                while not self._audio_stop.is_set():
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    if not checked_pin:
+                        checked_pin = True
+                        if chunk.startswith(b"ERR:PIN"):
+                            self.GLib.idle_add(self.status_bar.set_text, "PIN inválido para o áudio deste PC.")
+                            break
+                    write_all_fd(stdin_fd, chunk)
+            except Exception as exc:
+                if not self._audio_stop.is_set():
+                    self.GLib.idle_add(self.status_bar.set_text, f"Áudio indisponível ({target_port}): {exc}")
+            finally:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_snapshot(self, _w=None):
+        jpg = self._latest_jpg
+        if not jpg:
+            self.status_bar.set_text("Sem imagem disponível para guardar.")
+            return
+        base_dir = os.path.expanduser("~/Imagens")
+        if not os.path.isdir(base_dir):
+            base_dir = os.path.expanduser("~")
+        name = "pc"
+        if self._selected_key and self._selected_key in self._devices:
+            name = re.sub(r"[^A-Za-z0-9_-]", "_", self._devices[self._selected_key]["name"])
+        out_path = os.path.join(base_dir, f"SinalLivre_{name}_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
+        try:
+            with open(out_path, "wb") as f:
+                f.write(jpg)
+            self.status_bar.set_text(f"Captura guardada: {out_path}")
+        except OSError as exc:
+            self.status_bar.set_text(f"Erro ao guardar captura: {exc}")
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = max(1, alloc.width), max(1, alloc.height)
+        cr.set_source_rgb(0.05, 0.07, 0.10)
+        cr.paint()
+        pb = self._pixbuf
+        if pb is None:
+            return False
+        iw, ih = pb.get_width(), pb.get_height()
+        if iw <= 0 or ih <= 0:
+            return False
+        scale = min(w / float(iw), h / float(ih))
+        dw = max(1, int(iw * scale))
+        dh = max(1, int(ih * scale))
+        dx = (w - dw) // 2
+        dy = (h - dh) // 2
+        scaled = pb.scale_simple(dw, dh, self.GdkPixbuf.InterpType.BILINEAR)
+        if scaled is not None:
+            self.Gdk.cairo_set_source_pixbuf(cr, scaled, dx, dy)
+            cr.paint()
+        return False
+
+
+def run_tv_mode():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
+    tv = ClassroomTvWindow(initial_pin=initial_pin, standalone=True)
+    tv.show()
+    Gtk.main()
+
+
+def run_phone_screen_standalone():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, GLib
+    viewer = PhoneScreenViewerWindow()
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", default_video_port))
+    srv.listen(4)
+    srv.settimeout(0.8)
+
+    def accept_loop():
+        while not stop_srv.is_set():
+            try:
+                conn, addr = srv.accept()
+                viewer.attach_connection(conn, addr)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    viewer.win.connect("delete-event", lambda _w, _e: (stop_srv.set(), srv.close(), Gtk.main_quit(), True)[-1])
+    threading.Thread(target=accept_loop, daemon=True).start()
+    viewer.show()
+    Gtk.main()
+
+
 def run_gtk_gui():
     import gi
     gi.require_version("Gtk", "3.0")
@@ -1757,6 +2900,24 @@ def run_gtk_gui():
     sink_row.pack_start(btn_reload_sinks, False, False, 0)
     cfg_box.pack_start(sink_row, False, False, 0)
 
+    mic_out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    mic_out_row.pack_start(Gtk.Label(label="Saída Mic:", xalign=0), False, False, 0)
+    mic_out_combo = Gtk.ComboBoxText()
+    mic_out_combo.append("both", "Altifalantes + Microfone Virtual")
+    mic_out_combo.append("speakers", "Só Altifalantes (Baixa Latência)")
+    mic_out_combo.append("virtual_mic", "Só Microfone Virtual (Zoom/OBS)")
+    mic_out_combo.set_active_id("both")
+    mic_out_row.pack_start(mic_out_combo, True, True, 0)
+    cfg_box.pack_start(mic_out_row, False, False, 0)
+
+    pin_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    pin_row.pack_start(Gtk.Label(label="PIN da Sala:", xalign=0), False, False, 0)
+    pin_entry = Gtk.Entry()
+    pin_entry.set_placeholder_text("Opcional (para Modo TV / Provas)")
+    pin_entry.set_text(initial_pin)
+    pin_row.pack_start(pin_entry, True, True, 0)
+    cfg_box.pack_start(pin_row, False, False, 0)
+
     ips_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     ips_row.pack_start(Gtk.Label(label="IP(s) destino:", xalign=0), False, False, 0)
     target_entry = Gtk.Entry()
@@ -1766,6 +2927,22 @@ def run_gtk_gui():
     cfg_box.pack_start(ips_row, False, False, 0)
 
     vbox.pack_start(cfg_frame, False, False, 0)
+
+    # Aviso visível quando partilha ecrã (privacidade em sala de aula)
+    privacy_lbl = Gtk.Label(xalign=0)
+    privacy_lbl.set_line_wrap(True)
+    privacy_lbl.set_markup(
+        "<span foreground='#B45309'><small>👁 Ecrã partilhado visível para telemóveis e supervisores (Modo TV) na rede.</small></span>"
+    )
+    vbox.pack_start(privacy_lbl, False, False, 0)
+
+    # Barra rápida: Modo TV (Sala) + Ver Ecrã do Telemóvel
+    tools_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    btn_tv_mode = Gtk.Button(label="📺 Modo TV (Monitorizar Sala)")
+    btn_phone_screen = Gtk.Button(label="📱 Ecrã do Telemóvel")
+    tools_row.pack_start(btn_tv_mode, True, True, 0)
+    tools_row.pack_start(btn_phone_screen, True, True, 0)
+    vbox.pack_start(tools_row, False, False, 0)
 
     # Controlo principal e estado
     ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1794,7 +2971,19 @@ def run_gtk_gui():
             return False
         GLib.idle_add(_ui)
 
-    engine = LinuxAudioBridgeEngine(on_log=append_log)
+    phone_viewer_ref = [None]
+    tv_window_ref = [None]
+
+    def get_or_create_phone_viewer():
+        if phone_viewer_ref[0] is None:
+            phone_viewer_ref[0] = PhoneScreenViewerWindow(on_log=append_log)
+        return phone_viewer_ref[0]
+
+    def on_phone_screen_cb(conn, addr):
+        viewer = get_or_create_phone_viewer()
+        viewer.attach_connection(conn, addr)
+
+    engine = LinuxAudioBridgeEngine(on_log=append_log, on_phone_screen=on_phone_screen_cb)
 
     def populate_sinks():
         sink_combo.remove_all()
@@ -1830,7 +3019,7 @@ def run_gtk_gui():
                 c = engine.client_count()
                 status_text = f"● Activo ({engine.content_label()}) — {c} ligado(s)"
             else:
-                status_text = "● Microfone virtual activo"
+                status_text = "● Receptor telemóvel activo (Áudio + Ecrã)"
             status_label.set_markup(f"<span foreground='#16A34A'><b>{GLib.markup_escape_text(status_text)}</b></span>")
         else:
             btn_toggle.set_label("Iniciar")
@@ -1842,6 +3031,11 @@ def run_gtk_gui():
                 status_label.set_markup("<span foreground='#6B7280'><b>○ Parado</b></span>")
 
         content_row.set_sensitive(engine.mode == "serve")
+        mic_out_row.set_visible(engine.mode == "mic")
+        pin_row.set_visible(engine.mode == "serve")
+        pin_row.set_sensitive(not engine.running)
+        privacy_lbl.set_visible(engine.running and engine.mode == "serve" and engine.content_mode != "audio")
+        btn_phone_screen.set_sensitive(engine.mode == "mic")
         sink_row.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode != "video")
         mode_combo.set_sensitive(True)
         target_entry.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode == "audio")
@@ -1860,6 +3054,8 @@ def run_gtk_gui():
         else:
             engine.mode = mode_combo.get_active_id() or "serve"
             engine.content_mode = content_combo.get_active_id() or "audio"
+            engine.mic_output_mode = mic_out_combo.get_active_id() or "both"
+            engine.room_pin = pin_entry.get_text().strip()
             engine.selected_sink = sink_combo.get_active_id() or ""
             engine.connect_ips = target_entry.get_text().strip()
             engine.start()
@@ -1881,7 +3077,18 @@ def run_gtk_gui():
         was_running = engine.running
         engine.stop()
         engine.mode = new_mode
+        engine.mic_output_mode = mic_out_combo.get_active_id() or "both"
         if was_running:
+            engine.start()
+        refresh_ui()
+
+    def on_mic_out_changed(_widget):
+        new_out = mic_out_combo.get_active_id() or "both"
+        if new_out == engine.mic_output_mode:
+            return
+        engine.mic_output_mode = new_out
+        if engine.running and engine.mode == "mic":
+            engine.stop()
             engine.start()
         refresh_ui()
 
@@ -1896,9 +3103,23 @@ def run_gtk_gui():
             engine.start()
         refresh_ui()
 
+    def on_open_tv(_widget=None):
+        if tv_window_ref[0] is None:
+            tv_window_ref[0] = ClassroomTvWindow(initial_pin=pin_entry.get_text().strip(), standalone=False)
+        tv_window_ref[0].show()
+
+    def on_open_phone_screen(_widget=None):
+        get_or_create_phone_viewer().show()
+
     def on_quit(_widget=None):
+        if phone_viewer_ref[0] is not None:
+            phone_viewer_ref[0].close_stream()
         engine.stop()
         Gtk.main_quit()
+
+    mic_out_combo.connect("changed", on_mic_out_changed)
+    btn_tv_mode.connect("clicked", on_open_tv)
+    btn_phone_screen.connect("clicked", on_open_phone_screen)
 
     btn_toggle.connect("clicked", on_toggle)
     btn_reload_ip.connect("clicked", on_reload_ip)
@@ -2066,7 +3287,11 @@ def run_tk_gui():
     root.mainloop()
 
 
-if launch_mode == "cli":
+if launch_mode == "tv":
+    run_tv_mode()
+elif launch_mode == "receive_screen":
+    run_phone_screen_standalone()
+elif launch_mode == "cli":
     run_cli_headless()
 elif launch_mode == "interactive":
     run_interactive_cli()
@@ -2085,28 +3310,39 @@ fi
 
 if [[ "$MODE" == "mic" ]]; then
     echo "=============================================================="
-    echo "  SinalLivre Linux — Microfone sem fios (Telemóvel -> PC)"
+    echo "  SinalLivre Linux — Microfone & Altifalantes (Telemóvel -> PC)"
     echo "  IP(s) do PC : $(get_local_ips)"
     echo "  Porta UDP   : $PORT"
     echo "=============================================================="
 
-    # Cria um sink nulo e remapeia o monitor como microfone virtual real no PulseAudio/PipeWire
+    # Cria um sink nulo, desactiva mute a 100%, remapeia microfone virtual e liga loopback nos altifalantes
     SINK_MOD_ID=$(LC_ALL=C pactl load-module module-null-sink \
         sink_name=AudioBridge_VirtualMic_Sink \
         sink_properties=device.description="AudioBridge_Saida_Interna")
+    LC_ALL=C pactl set-sink-mute AudioBridge_VirtualMic_Sink 0 >/dev/null 2>&1 || true
+    LC_ALL=C pactl set-sink-volume AudioBridge_VirtualMic_Sink 100% >/dev/null 2>&1 || true
 
     SRC_MOD_ID=$(LC_ALL=C pactl load-module module-remap-source \
         master=AudioBridge_VirtualMic_Sink.monitor \
         source_name=AudioBridge_VirtualMic \
         source_properties=device.description="AudioBridge_Microfone" 2>/dev/null || true)
+    LC_ALL=C pactl set-source-mute AudioBridge_VirtualMic 0 >/dev/null 2>&1 || true
+    LC_ALL=C pactl set-source-volume AudioBridge_VirtualMic 100% >/dev/null 2>&1 || true
+
+    LOOPBACK_MOD_ID=$(LC_ALL=C pactl load-module module-loopback \
+        source=AudioBridge_VirtualMic_Sink.monitor \
+        latency_msec=15 2>/dev/null || true)
 
     if [[ -n "$SRC_MOD_ID" ]]; then
         echo "[✓] Microfone virtual criado: 'AudioBridge_Microfone'"
     else
         echo "[✓] Fonte virtual criada: 'Monitor of AudioBridge_Saida_Interna'"
     fi
-    echo "    Seleccione-o no Zoom, Discord, OBS ou Chrome."
-    echo "    No telemóvel: escolha '$PC_NAME' na aba Canais e prima Emitir."
+    if [[ -n "$LOOPBACK_MOD_ID" ]]; then
+        echo "[✓] Som também activo nos altifalantes do PC (latência reduzida)."
+    fi
+    echo "    Seleccione 'AudioBridge_Microfone' no Zoom, Discord, OBS ou Chrome."
+    echo "    No telemóvel: escolha '$PC_NAME' na aba Emitir/Canais e prima Emitir."
     echo "    Dica: digite 'r' + Enter para Reload de IP se mudar de rede. Ctrl+C para sair."
 
     PACAT_PROC_FLAG=""
@@ -2114,13 +3350,14 @@ if [[ "$MODE" == "mic" ]]; then
         PACAT_PROC_FLAG="--process-time-msec=10"
     fi
 
-    # Recebe UDP na porta 5000, remove o cabeçalho de 8 bytes e envia PCM sem buffering para pacat
-    python3 /dev/fd/3 "$PORT" "$BEACON_PORT" "$PC_NAME" 3<<'PYEOF' | PULSE_LATENCY_MSEC=20 pacat --playback --device=AudioBridge_VirtualMic_Sink --rate=44100 --channels=2 --format=s16le --latency-msec=20 ${PACAT_PROC_FLAG:+"$PACAT_PROC_FLAG"}
-import ipaddress, os, shutil, socket, subprocess, sys, threading
+    # Recebe UDP na porta 5000 com drenagem de backlog para manter latência <= 40ms
+    python3 /dev/fd/3 "$PORT" "$BEACON_PORT" "$PC_NAME" "$VIDEO_PORT" 3<<'PYEOF' | PULSE_LATENCY_MSEC=20 pacat --playback --device=AudioBridge_VirtualMic_Sink --rate=44100 --channels=2 --format=s16le --latency-msec=20 ${PACAT_PROC_FLAG:+"$PACAT_PROC_FLAG"}
+import ipaddress, os, select, shutil, socket, subprocess, sys, threading
 
 port = int(sys.argv[1])
 beacon_port = int(sys.argv[2])
 pc_name = sys.argv[3]
+video_port = int(sys.argv[4]) if len(sys.argv) > 4 else 5002
 stop = threading.Event()
 beacon_wake = threading.Event()
 
@@ -2168,7 +3405,7 @@ def get_net_targets():
     return items or [(None, "255.255.255.255")]
 
 def beacon_loop():
-    msg = f"AUDIOBRIDGE_PC_MIC|{pc_name}|{port}".encode("utf-8")
+    msg = f"AUDIOBRIDGE_PC_MIC|{pc_name}|{port}|{video_port}".encode("utf-8")
     while not stop.is_set():
         for local_ip, brd in get_net_targets():
             for target in ("255.255.255.255", brd):
@@ -2207,16 +3444,28 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
 sock.bind(("0.0.0.0", port))
+sock.setblocking(False)
 out_fd = sys.stdout.fileno()
 
 try:
-    while True:
-        data, _ = sock.recvfrom(8192)
-        if len(data) > 8:
-            pcm = data[8:]
-            aligned = len(pcm) - (len(pcm) % 4)
-            if aligned > 0:
-                write_all_fd(out_fd, pcm[:aligned])
+    while not stop.is_set():
+        ready, _, _ = select.select([sock], [], [], 0.25)
+        if not ready:
+            continue
+        pkts = []
+        while True:
+            try:
+                data, _ = sock.recvfrom(8192)
+                if len(data) > 8:
+                    pkts.append(data)
+            except BlockingIOError:
+                break
+        if pkts:
+            for pkt in pkts[-2:]:
+                pcm = pkt[8:]
+                aligned = len(pcm) - (len(pcm) % 4)
+                if aligned > 0:
+                    write_all_fd(out_fd, pcm[:aligned])
 except (KeyboardInterrupt, BrokenPipeError):
     pass
 finally:

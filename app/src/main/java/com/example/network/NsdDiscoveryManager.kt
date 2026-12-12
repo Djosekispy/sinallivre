@@ -108,11 +108,13 @@ class NsdDiscoveryManager(context: Context) {
                     val parts = msg.removePrefix(BEACON_PREFIX_PC_MIC).split("|")
                     val pcName = parts.getOrNull(0)?.trim()?.ifBlank { "Computador" } ?: "Computador"
                     val port = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_PORT
+                    val videoPort = parts.getOrNull(2)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_VIDEO_PORT
                     DiscoveredChannel(
                         name = pcName,
                         ip = cleanIp,
                         port = port,
-                        source = ChannelSource.PC_MIC
+                        source = ChannelSource.PC_MIC,
+                        videoPort = videoPort
                     )
                 }
                 else -> null

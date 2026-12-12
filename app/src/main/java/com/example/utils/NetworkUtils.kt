@@ -11,6 +11,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.util.Locale
 
 /**
@@ -229,6 +230,34 @@ object NetworkUtils {
             }
         }
 
+        return socket
+    }
+
+    /**
+     * Cria um Socket TCP vinculado à rede Wi-Fi activa para garantir tráfego local sem desvio pelos dados móveis.
+     */
+    fun createBoundTcpSocket(context: Context, targetIp: String): Socket {
+        val socket = Socket()
+        val matchingInterfaceAddr = findMatchingLocalIpv4(listOf(targetIp))
+        if (matchingInterfaceAddr != null) {
+            try {
+                socket.bind(InetSocketAddress(matchingInterfaceAddr, 0))
+            } catch (e: Exception) {
+                Log.w(TAG, "Falha ao vincular Socket TCP a ${matchingInterfaceAddr.hostAddress}: ${e.message}")
+            }
+        }
+        val wifiNetwork = findWifiNetwork(context)
+        if (wifiNetwork != null) {
+            val shouldBindWifi = matchingInterfaceAddr == null ||
+                matchingInterfaceAddr.hostAddress == getLocalIpAddress(context)
+            if (shouldBindWifi) {
+                try {
+                    wifiNetwork.bindSocket(socket)
+                } catch (e: Exception) {
+                    Log.w(TAG, "wifiNetwork.bindSocket (TCP) falhou: ${e.message}")
+                }
+            }
+        }
         return socket
     }
 

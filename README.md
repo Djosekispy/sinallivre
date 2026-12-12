@@ -13,8 +13,9 @@ Com o **SinalLivre**, pode transformar qualquer telemóvel Android numa **coluna
 | Direcção | Conteúdo Suportado | Como Funciona |
 | :--- | :--- | :--- |
 | **PC → Telemóvel(is)** | **Só Áudio**, **Áudio + Vídeo (Ecrã)** ou **Só Vídeo** | O computador escolhe o que quer transmitir e um ou mais telemóveis recebem em directo por TCP. |
+| **Telemóvel → PC** | **Áudio**, **Áudio + Ecrã** ou **Só Ecrã** (+ Controlo Remoto) | O telemóvel envia som em baixa latência (UDP `5000`) e/ou o ecrã (`MediaProjection` TCP `5002`), podendo ser controlado pelo rato/teclado do PC. |
 | **Telemóvel → Telemóvel(is)** | **Áudio do Sistema** ou **Microfone** | O emissor captura o som interno ou mic e envia em tempo real por UDP (unicast, vários IPs ou Broadcast). |
-| **Telemóvel → PC** *(em melhoria)* | **Microfone sem fios** | O telemóvel envia o microfone para o PC (no Linux cria fonte virtual; ver melhorias planeadas em [`sugests.md`](sugests.md)). |
+| **PC → PC (Modo TV)** | **Ecrã + Áudio do Sistema / Microfone** | Um PC supervisor descobre computadores na rede, alterna entre postos (`←`/`→`), escolhe áudio e guarda capturas (com PIN opcional). |
 
 ---
 
@@ -50,9 +51,10 @@ Com o **SinalLivre**, pode transformar qualquer telemóvel Android numa **coluna
 - **Formato de Áudio**: PCM 16-bit, 44100 Hz, Estéreo.
 - **Formato de Vídeo**: H.264 Annex-B (`ABH4`) ou frames JPEG (`ABJP`) com cabeçalho binário de 8 bytes.
 - **Portas de Rede**:
-  - `5000` (`UDP` / `TCP`): Áudio em tempo real (UDP telemóvel ↔ telemóvel/mic; TCP PC → telemóvel).
-  - `5001` (`UDP`): Beacon de descoberta na rede local (anuncia nome, modo de conteúdo e porta de vídeo).
-  - `5002` (`TCP`): Fluxo de vídeo (PC → telemóvel).
+  - `5000` (`UDP` / `TCP`): Áudio em tempo real (UDP telemóvel ↔ telemóvel/PC; TCP PC → telemóvel/Modo TV).
+  - `5001` (`UDP`): Beacon de descoberta na rede local (anuncia nome, portas, modo de conteúdo e indicação de PIN).
+  - `5002` (`TCP`): Fluxo de vídeo bidireccional (PC → telemóvel, PC → Modo TV, ou Telemóvel → PC + comandos de controlo remoto).
+  - `5004` (`TCP`): Microfone do PC sob demanda (utilizado no **Modo TV** apenas quando o supervisor selecciona ouvir o microfone de um posto).
 
 ---
 
@@ -99,10 +101,10 @@ Não precisa de instalar programas nem dependências Python. Na pasta `pc/` exis
 2. **Via PowerShell / Terminal**:
    ```powershell
    powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1
-   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -NoTray -Content audio_video
-   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -NoTray -Content video
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -NoTray -Content audio_video -Pin 1234
    powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -Connect "192.168.1.45,192.168.1.46"
    powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -MicMode
+   powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -TvMode -Pin 1234
    ```
 - *(Opcional para vídeo H.264 mais fluido)*: coloque o `ffmpeg.exe` na pasta `pc\` ou no `PATH` do sistema; caso contrário, o Windows usa automaticamente captura JPEG nativa via GDI+.
 - *(Nota de rede)*: se o telemóvel não encontrar o computador ou não ligar, confirme que a rede Wi-Fi está definida como **Privada** no Windows e permita o PowerShell na **Firewall do Windows** (portas TCP `5000`/`5002` e UDP `5001`).
@@ -137,10 +139,23 @@ Não precisa de instalar programas nem dependências Python. Na pasta `pc/` exis
 1. **No Receptor**: Vá a **Receptor → Telemóvel**, active **Canal público** (ou copie o IP mostrado) e prima **Ouvir**.
 2. **No Emissor**: Escolha **Áudio do Sistema** ou **Microfone**, seleccione o receptor na aba **Canais** (ou leia o QR Code / introduza o IP / toque no ícone **Broadcast**) e prima **Emitir**.
 
-### 3. Telemóvel como Microfone para o PC *(experimental)*
-- **Linux**: `./pc/audiobridge_linux.sh --mic`
-- **Windows**: Ícone da barra de tarefas → **Modo** → **Telemóvel -> PC (Microfone)**
-- **Android**: Aba **Canais** → toque em **Microfone no PC** (ou **Emissor → Microfone**).
+### 3. Telemóvel → PC (Microfone, Partilha de Ecrã e Controlo Remoto)
+- **No PC**:
+  - **Linux**: `./pc/audiobridge_linux.sh --gui` (seleccione *Telemóvel → PC* e escolha *Altifalantes + Microfone Virtual* ou *Só Altifalantes*) ou `./pc/audiobridge_linux.sh --mic` / `--receive-screen`.
+  - **Windows**: Ícone da barra de tarefas → **Modo → Telemóvel -> PC (Microfone + Ecrã)** (ou `-MicMode` / `-ReceiveScreen`).
+- **No Telemóvel**:
+  1. Na aba **Emissor**, seleccione o modo de transmissão (**Só Áudio**, **Áudio + Ecrã** ou **Só Ecrã**) e toque no PC descoberto na aba **Canais** (ou introduza o IP do PC).
+  2. Para **controlar o telemóvel pelo computador** (clique, arrastar, Voltar/Início/Recentes e texto): active o cartão **Controlo Remoto pelo PC**, leia o aviso e aceite a confirmação.
+  > **Requisito do Android para Controlo Remoto:** o utilizador precisa de activar **Definições → Acessibilidade → SinalLivre** no telemóvel (permite gestos e botões globais), **ou** usar **Depuração USB/Sem Fios (ADB)** caso pretenda controlo também sobre diálogos protegidos do sistema.
+
+### 4. Modo TV / Monitorização de Sala (PC → PC para Provas Práticas)
+- **Nos computadores dos alunos (emissores)**:
+  - **Linux**: `./pc/audiobridge_linux.sh --audio-video --pin 1234 --name "PC-01"` (ou na GUI defina **PIN da Sala** e escolha **Áudio + Vídeo**).
+  - **Windows**: `powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -Content audio_video -Pin 1234 -Name "PC-01"` (ou pelo menu do ícone na barra de tarefas).
+- **No computador do professor (Modo TV)**:
+  - **Linux**: `./pc/audiobridge_linux.sh --tv --pin 1234` (ou botão **📺 Modo TV (Monitorizar Sala)** na janela principal).
+  - **Windows**: `powershell -ExecutionPolicy Bypass -File pc\AudioBridgeWin.ps1 -TvMode -Pin 1234` (ou **Abrir Modo TV (Monitorizar Sala)...** na barra de tarefas).
+  - Use **◀ Anterior / Seguinte ▶** (ou setas `←` / `→` do teclado) para percorrer os computadores, escolha **Silêncio / Áudio PC (5000) / Mic PC (5004)** e prima **Captura** para guardar evidência JPEG.
 
 ---
 

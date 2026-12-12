@@ -8,9 +8,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioConstants
 import com.example.audio.PcMediaMode
+import com.example.audio.PhoneMediaMode
 import com.example.network.ChannelSource
 import com.example.network.DiscoveredChannel
 import com.example.network.NsdDiscoveryManager
+import com.example.remote.SinalLivreAccessibilityService
 import com.example.service.AudioBridgeTileService
 import com.example.service.AudioReceiverService
 import com.example.service.AudioSenderService
@@ -119,8 +121,19 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     )
     val channelName: StateFlow<String> = _channelName.asStateFlow()
 
-    // Fonte de Áudio do Emissor
+    private var senderVideoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT
+
+    // Fonte de Áudio, Modo de Mídia e Controlo Remoto do Emissor
     val audioSourceType: StateFlow<AudioSourceType> = AudioSenderService.audioSourceType
+    val phoneMediaMode: StateFlow<PhoneMediaMode> = AudioSenderService.phoneMediaMode
+    val videoFramesSentCount: StateFlow<Long> = AudioSenderService.videoFramesSentCount
+    val remoteControlActive: StateFlow<Boolean> = AudioSenderService.remoteControlActive
+    val isAccessibilityEnabled: StateFlow<Boolean> = SinalLivreAccessibilityService.isServiceEnabled
+
+    private val _remoteControlEnabled = MutableStateFlow(
+        prefs.getBoolean("pref_remote_control_enabled", false)
+    )
+    val remoteControlEnabled: StateFlow<Boolean> = _remoteControlEnabled.asStateFlow()
 
     // Canais Descobertos em Segundo Plano na Rede Local
     val discoveredChannels: StateFlow<List<DiscoveredChannel>> = nsdDiscoveryManager.discoveredChannels
@@ -146,6 +159,12 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     val activePcMediaMode: StateFlow<PcMediaMode> = AudioReceiverService.activePcMediaMode
 
     init {
+        val savedPhoneMode = runCatching {
+            PhoneMediaMode.valueOf(prefs.getString("pref_phone_media_mode", PhoneMediaMode.AUDIO.name) ?: PhoneMediaMode.AUDIO.name)
+        }.getOrDefault(PhoneMediaMode.AUDIO)
+        AudioSenderService.setPhoneMediaMode(savedPhoneMode)
+        SinalLivreAccessibilityService.refreshEnabledState(application)
+
         refreshLocalIp()
         nsdDiscoveryManager.startDiscovery()
         viewModelScope.launch {
@@ -162,6 +181,21 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     fun setAudioSourceType(type: AudioSourceType) {
         AudioSenderService.setAudioSourceType(type)
         AudioBridgeTileService.requestTileRefresh(getApplication())
+    }
+
+    fun setPhoneMediaMode(mode: PhoneMediaMode) {
+        AudioSenderService.setPhoneMediaMode(mode)
+        prefs.edit().putString("pref_phone_media_mode", mode.name).apply()
+        AudioBridgeTileService.requestTileRefresh(getApplication())
+    }
+
+    fun setRemoteControlEnabled(enabled: Boolean) {
+        _remoteControlEnabled.value = enabled
+        prefs.edit().putBoolean("pref_remote_control_enabled", enabled).apply()
+    }
+
+    fun refreshAccessibilityStatus() {
+        SinalLivreAccessibilityService.refreshEnabledState(getApplication())
     }
 
     fun toggleTheme(currentlyDark: Boolean) {
@@ -230,6 +264,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.RECEIVER)
             }
             ChannelSource.PC_MIC -> {
+                senderVideoPort = channel.videoPort
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
                 setAudioSourceType(AudioSourceType.MICROPHONE)
@@ -237,6 +272,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.SENDER)
             }
             ChannelSource.PHONE -> {
+                senderVideoPort = AudioConstants.DEFAULT_VIDEO_PORT
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
                 recordRecentConnection(channel.ip, channel.name, RecentConnectionType.PHONE_TARGET, channel.port)
@@ -378,12 +414,15 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
         val intent = Intent(context, AudioSenderService::class.java).apply {
             action = AudioConstants.ACTION_START_SENDER
             putExtra(AudioConstants.EXTRA_AUDIO_SOURCE, audioSourceType.value.name)
+            putExtra(AudioConstants.EXTRA_PHONE_MEDIA_MODE, phoneMediaMode.value.name)
+            putExtra(AudioConstants.EXTRA_REMOTE_CONTROL_ENABLED, _remoteControlEnabled.value)
             putExtra(AudioConstants.EXTRA_RESULT_CODE, resultCode)
             if (resultData != null) {
                 putExtra(AudioConstants.EXTRA_RESULT_DATA, resultData)
             }
             putExtra(AudioConstants.EXTRA_TARGET_IP, ip)
             putExtra(AudioConstants.EXTRA_TARGET_PORT, port)
+            putExtra(AudioConstants.EXTRA_VIDEO_PORT, senderVideoPort)
         }
         context.startForegroundService(intent)
     }

@@ -6,21 +6,21 @@ Este documento reúne as tarefas em aberto e melhorias planeadas para o **SinalL
 
 ---
 
-## 🔥 Prioridades Actuais (Por Fazer)
+## 🔥 Prioridades Actuais (Implementadas)
 
-- [ ] **Corrigir transmissão de áudio do telemóvel para o PC (Delay elevado e ausência de som)**
-  - Investigar e resolver o atraso acumulado e os casos em que não se ouve áudio no computador (ex.: alinhamento de *sample rate*/canais entre `AudioSenderService` e os receptores no Linux/Windows, gestão de buffer no `pacat`/WaveOut e detecção automática do dispositivo de saída/microfone virtual sem exigir configuração manual no sistema).
-- [ ] **Partilha de ecrã do telemóvel para o PC**
-  - Implementar captura de ecrã no Android (`MediaProjection` + codificação H.264 via `MediaCodec` por hardware) e janela receptora leve nos clientes de PC (Linux e Windows) para visualizar o ecrã do telemóvel em tempo real com opção de *Só Áudio*, *Áudio + Vídeo* ou *Só Vídeo*.
-- [ ] **Controlo remoto do telemóvel a partir do computador (durante a partilha de ecrã)**
-  - Permitir clicar, deslizar, navegar e escrever no telemóvel usando o rato e teclado do PC enquanto o ecrã está a ser partilhado.
+- [x] **Corrigir transmissão de áudio do telemóvel para o PC (Delay elevado e ausência de som)**
+  - Resolvido com captura baixa latência no Android, desactivação de *mute* + loopback a 100% no Linux, `waveOutSetVolume` no Windows e drenagem de fila UDP (*backlog* descartado mantendo apenas os pacotes mais recentes para `<= 40 ms` de latência).
+- [x] **Partilha de ecrã do telemóvel para o PC**
+  - Captura de ecrã no Android (`MediaProjection` + H.264 `MediaCodec` com *fallback* JPEG automático na porta TCP `5002`) com escolha de *Só Áudio*, *Áudio + Ecrã* ou *Só Ecrã* e janela receptora nativa em Linux (GTK) e Windows (WinForms).
+- [x] **Controlo remoto do telemóvel a partir do computador (durante a partilha de ecrã)**
+  - Clique (*Tap*), deslize (*Swipe*), navegação global (*Voltar*, *Início*, *Recentes*), *Backspace* e envio de texto a partir do rato/teclado do computador na mesma ligação TCP.
   - **Requisitos adicionais no Android (informar claramente o utilizador):**
-    - Activar um **Serviço de Acessibilidade (`AccessibilityService`)** dedicado do SinalLivre para injectar gestos (`dispatchGesture`) e acções globais (Voltar, Início, Recentes), **ou** activar a **Depuração USB / Depuração Sem Fios (ADB)** para injecção de eventos de toque e teclado (necessário caso o utilizador pretenda controlo completo inclusive sobre ecrãs protegidos ou fora da app).
-    - Exigir confirmação explícita no ecrã do telemóvel antes de aceitar qualquer sessão de controlo remoto.
-- [ ] **Elevação do Design da Aplicação (UI/UX Profissional)**
-  - Refinar a identidade visual do **SinalLivre** em todos os separadores (*Emissor*, *Receptor*, *Canais*, *Recentes*): hierarquia tipográfica mais nítida, cartões e estados vazios mais elegantes, micro-animações fluidas, consistência entre tema claro e escuro e ícones personalizados para a nova marca.
-- [ ] **Modo TV / Monitorização de Sala no PC (PC → PC — Apoio a Provas Práticas)**
-  - Receptor no computador capaz de listar vários PCs emissores na mesma rede, alternar rapidamente entre eles para ver o ecrã e ouvir o áudio do sistema ou do microfone de cada máquina *(ver detalhes estruturados na secção abaixo)*.
+    - Activar o **Serviço de Acessibilidade (`SinalLivreAccessibilityService`)** em *Definições → Acessibilidade → SinalLivre* para injectar gestos e texto, **ou** usar **Depuração USB / Sem Fios (ADB)** caso pretenda controlo sobre ecrãs protegidos.
+    - Exige confirmação explícita no diálogo de consentimento antes de iniciar cada sessão com controlo remoto.
+- [x] **Elevação do Design da Aplicação (UI/UX Profissional)**
+  - Novo medidor animado de sinal (`AudioSignalMeter`), barra de estado em directo (*EMISSÃO*/*ACTIVO*), cartões renovados nos separadores *Emissor*, *Receptor*, *Canais* e *Recentes*, e estados vazios melhorados.
+- [x] **Modo TV / Monitorização de Sala no PC (PC → PC — Apoio a Provas Práticas)**
+  - Receptor dedicado no Linux (`--tv`) e Windows (`-TvMode` / barra de tarefas) para listar PCs na rede, alternar rapidamente entre postos e ouvir o sistema ou microfone de cada máquina.
 
 ---
 
@@ -28,18 +28,18 @@ Este documento reúne as tarefas em aberto e melhorias planeadas para o **SinalL
 
 Funcionalidade pensada para **laboratórios, aulas e provas práticas**, permitindo que um computador central (ex.: **PC do professor**) acompanhe vários computadores na rede local sem depender de internet:
 
-- [ ] **Lista de Dispositivos Activos & Troca Rápida ("Modo TV / Zapping")**
-  - Descobrir automaticamente todos os computadores a partilhar na sub-rede (identificados por nome do aluno/posto, ex.: `PC-01`, `Ana-Laptop`), permitindo ao supervisor alternar de um computador para outro com 1 clique ou pelas setas do teclado.
-- [ ] **Visualização de Ecrã + Selecção de Áudio (Sistema ou Microfone)**
-  - Ao seleccionar um computador na lista, abrir a transmissão de vídeo do ecrã e permitir alternar ou misturar o áudio recebido entre **Som do Sistema** (vídeos, notificações, chamadas), **Microfone do PC** ou **Silenciado** (apenas observar o ecrã).
+- [x] **Lista de Dispositivos Activos & Troca Rápida ("Modo TV / Zapping")**
+  - Descoberta automática na sub-rede (UDP `5001`), ligação manual por IP e troca instantânea com botões **◀ Anterior / Seguinte ▶** ou pelas setas do teclado (`←` / `→`).
+- [x] **Visualização de Ecrã + Selecção de Áudio (Sistema ou Microfone)**
+  - Permite alternar por posto entre **Silêncio**, **Áudio do PC (`5000`)** ou **Microfone do PC (`5004`)**.
 - [ ] **Modo Mosaico / Grelha de Miniaturas (Opcional)**
   - Exibir uma grelha com pré-visualizações leves (ex.: 1–2 FPS para poupar largura de banda da rede escolar) de vários computadores ao mesmo tempo, abrindo em ecrã inteiro ao clicar num posto específico.
-- [ ] **Controlo de Banda e Latência por Rede Local**
-  - Iniciar stream de vídeo em alta fluidez apenas para o computador que o professor está a ver em foco (ou em baixa taxa para a grelha), evitando saturar o router quando há 15–30 computadores ligados.
-- [ ] **Segurança, Privacidade e Código de Sala**
-  - **Código de Sala / PIN do Supervisor**: Impedir que qualquer computador aleatório ou outro aluno veja os ecrãs dos colegas — apenas o PC receptor autenticado com o PIN da prova pode ligar-se aos emissores.
-  - **Indicador Visível no PC do Estudante**: Exibir sempre um ícone/aviso discreto na barra de tarefas a indicar que o ecrã e/ou áudio estão a ser partilhados durante a sessão, garantindo transparência.
-  - **Captura de Evidência Pontual (Snapshot)**: Botão rápido para o professor guardar uma imagem do ecrã observado (com nome do posto e hora) em caso de detecção de fraude.
+- [x] **Controlo de Banda e Latência por Rede Local**
+  - Transmissão do microfone (`5004`) e leitura de vídeo em alta fluidez activadas sob demanda apenas para o posto actualmente em foco.
+- [x] **Segurança, Privacidade e Código de Sala**
+  - **Código de Sala / PIN do Supervisor (`--pin` / `-Pin`)**: Handshake TCP autenticado por PIN nos streams de áudio, vídeo e microfone.
+  - **Indicador Visível no PC do Estudante**: Aviso permanente na interface Linux e notificação na barra de tarefas do Windows durante partilha de ecrã.
+  - **Captura de Evidência Pontual (Snapshot)**: Botão **Captura** no Modo TV para guardar imagem JPEG datada do ecrã observado.
 
 ---
 
@@ -85,8 +85,8 @@ Funcionalidade pensada para **laboratórios, aulas e provas práticas**, permiti
   - Permitir que o PC ou um telemóvel emissor envie o mesmo fluxo para **2 ou mais telemóveis ao mesmo tempo**.
 - [x] **Ícone discreto na barra de tarefas no Windows (Tray Icon)**
   - Interface minimalista na área de notificação do Windows (PowerShell/WinForms nativo, zero instalações) com selector de conteúdo e exibição rápida do IP.
-- [x] **Telemóvel como Microfone para o PC**
-  - Usar o modo *Emissor (Microfone)* do Android como microfone sem fios reconhecido pelo computador *(requer correcção de latência/som listada nas prioridades)*.
+- [x] **Telemóvel como Microfone e Partilha de Ecrã para o PC**
+  - Usar o modo *Emissor* do Android para enviar som/microfone em baixa latência e/ou o ecrã do telemóvel para o computador, com controlo remoto opcional.
 - [x] **Script nativo para Linux (PulseAudio / PipeWire / Wayland)**
   - Script `.sh` em `pc/` com interface GTK/Tk, captura de áudio nativa (`parec`/`pactl`) e captura de ecrã Wayland (`xdg-desktop-portal` + PipeWire) e X11.
 
@@ -114,13 +114,13 @@ Funcionalidade pensada para **laboratórios, aulas e provas práticas**, permiti
 ## 5. Segurança, Rede e Comunidade Open Source
 
 - [ ] **PIN de emparelhamento e encriptação do tráfego (TLS)**
-  - Em redes Wi-Fi públicas ou partilhadas, autenticar os dispositivos com código PIN de 4–6 dígitos e cifrar o túnel (essencial antes de activar partilha de ecrã Android e controlo remoto).
+  - Em redes Wi-Fi públicas ou partilhadas, autenticar dispositivos Android ↔ PC com código PIN e cifrar os túneis TCP/UDP com TLS *(o PIN de sala opcional já está implementado para o Modo TV PC → PC)*.
 - [ ] **Ligação por cabo USB (ADB Reverse / USB Tethering automático)**
   - Oferecer modo com fio automático via USB para latência próxima de zero quando o Wi-Fi estiver congestionado.
 - [x] **Workflow de CI no GitHub Actions**
   - Compilação automática (`assembleDebug`) e execução de testes unitários a cada *Pull Request*.
 - [x] **Testes unitários adicionais**
-  - Cobertura para `JitterBuffer`, alinhamento de áudio PCM, descoberta de rede e gestão de ligações.
+  - Cobertura para `JitterBuffer`, alinhamento de áudio PCM, descoberta de rede (beacons `AUDIOBRIDGE_PC` / `AUDIOBRIDGE_PC_MIC`), `RemoteControlCommand` e gestão de ligações.
 - [x] **Publicação de APK nas Releases do GitHub**
   - Geração automatizada do APK nas *Releases* para instalação directa.
 

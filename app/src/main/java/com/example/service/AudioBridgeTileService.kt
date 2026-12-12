@@ -85,11 +85,13 @@ class AudioBridgeTileService : TileService() {
                     Manifest.permission.RECORD_AUDIO
                 ) == PackageManager.PERMISSION_GRANTED
                 val isMicMode = AudioSenderService.audioSourceType.value == AudioSourceType.MICROPHONE
+                val isAudioOnly = AudioSenderService.phoneMediaMode.value == com.example.audio.PhoneMediaMode.AUDIO
 
-                if (isMicMode && hasMicPermission && NetworkUtils.isValidIpList(targetIp)) {
+                if (isAudioOnly && isMicMode && hasMicPermission && NetworkUtils.isValidIpList(targetIp)) {
                     val startIntent = Intent(this, AudioSenderService::class.java).apply {
                         action = AudioConstants.ACTION_START_SENDER
                         putExtra(AudioConstants.EXTRA_AUDIO_SOURCE, AudioSourceType.MICROPHONE.name)
+                        putExtra(AudioConstants.EXTRA_PHONE_MEDIA_MODE, com.example.audio.PhoneMediaMode.AUDIO.name)
                         putExtra(AudioConstants.EXTRA_TARGET_IP, targetIp)
                         putExtra(AudioConstants.EXTRA_TARGET_PORT, port)
                     }
@@ -100,7 +102,7 @@ class AudioBridgeTileService : TileService() {
                         openMainActivity(autoStart = true)
                     }
                 } else {
-                    // Captura de áudio do sistema requer diálogo MediaProjection ou IP válido
+                    // Captura de áudio do sistema ou partilha de ecrã requer diálogo MediaProjection
                     openMainActivity(autoStart = NetworkUtils.isValidIpList(targetIp))
                 }
             }

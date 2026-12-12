@@ -5,8 +5,10 @@ import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,20 +25,33 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.PresentToAll
 import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Speaker
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,9 +66,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.audio.PhoneMediaMode
 import com.example.service.AudioSourceType
+import com.example.ui.theme.JetBrainsMono
 import com.example.utils.NetworkUtils
 import com.example.utils.ParsedQrTarget
 
@@ -63,12 +82,20 @@ fun SenderScreen(
     isMuted: Boolean = false,
     audioPeakLevel: Float = 0f,
     packetsSentCount: Long = 0L,
+    videoFramesSentCount: Long = 0L,
     errorMessage: String?,
     audioSourceType: AudioSourceType,
+    phoneMediaMode: PhoneMediaMode = PhoneMediaMode.AUDIO,
+    remoteControlEnabled: Boolean = false,
+    remoteControlActive: Boolean = false,
+    isAccessibilityEnabled: Boolean = false,
     onIpChange: (String) -> Unit,
     onBroadcastClick: () -> Unit,
     onQrScanned: (ParsedQrTarget) -> Unit = {},
     onAudioSourceChange: (AudioSourceType) -> Unit,
+    onPhoneMediaModeChange: (PhoneMediaMode) -> Unit = {},
+    onRemoteControlToggle: (Boolean) -> Unit = {},
+    onOpenAccessibilitySettings: () -> Unit = {},
     onToggleMute: () -> Unit = {},
     onStartClick: () -> Unit,
     onStopClick: () -> Unit,
@@ -77,6 +104,7 @@ fun SenderScreen(
     val context = LocalContext.current
     val isValidIp = NetworkUtils.isValidIpList(targetIp)
     var showQrScanner by remember { mutableStateOf(false) }
+    var showRemoteControlDialog by remember { mutableStateOf(false) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -115,10 +143,28 @@ fun SenderScreen(
         )
     }
 
+    if (showRemoteControlDialog) {
+        RemoteControlConsentDialog(
+            isAccessibilityEnabled = isAccessibilityEnabled,
+            onConfirmEnable = { openSettings ->
+                showRemoteControlDialog = false
+                onRemoteControlToggle(true)
+                if (openSettings && !isAccessibilityEnabled) {
+                    onOpenAccessibilitySettings()
+                }
+            },
+            onDismiss = { showRemoteControlDialog = false }
+        )
+    }
+
     val activeGreen = MaterialTheme.colorScheme.secondary
     val mutedAmber = MaterialTheme.colorScheme.tertiary
 
-    val isSilentCapture = isTransmitting && !isMuted && packetsSentCount > 30L && audioPeakLevel < 0.001f
+    val isSilentCapture = isTransmitting &&
+        phoneMediaMode != PhoneMediaMode.VIDEO &&
+        !isMuted &&
+        packetsSentCount > 30L &&
+        audioPeakLevel < 0.001f
 
     val statusColor by animateColorAsState(
         targetValue = when {
@@ -131,6 +177,12 @@ fun SenderScreen(
     )
 
     val statusText = when {
+        isTransmitting && phoneMediaMode == PhoneMediaMode.VIDEO ->
+            if (remoteControlActive) "A partilhar ecrã • Controlo activo" else "A partilhar ecrã"
+        isTransmitting && phoneMediaMode == PhoneMediaMode.AUDIO_VIDEO && isMuted ->
+            "Ecrã em directo (áudio silenciado)"
+        isTransmitting && phoneMediaMode == PhoneMediaMode.AUDIO_VIDEO ->
+            if (remoteControlActive) "Ecrã + áudio • Controlo activo" else "A partilhar ecrã e áudio"
         isTransmitting && isMuted -> "Emissão silenciada"
         isSilentCapture && audioSourceType == AudioSourceType.SYSTEM_AUDIO ->
             "Sem áudio do sistema (reproduza média ou verifique DRM)"
@@ -138,7 +190,7 @@ fun SenderScreen(
         isTransmitting && audioSourceType == AudioSourceType.MICROPHONE -> "A transmitir voz"
         isTransmitting -> "A transmitir áudio"
         errorMessage != null -> "Erro de ligação"
-        else -> "Pronto"
+        else -> "Pronto para emitir"
     }
 
     val sourceOptions = listOf(
@@ -156,6 +208,9 @@ fun SenderScreen(
         )
     )
 
+    val targetSingleIp = NetworkUtils.parseIpList(targetIp).firstOrNull()
+    val isBroadcastIp = targetSingleIp?.endsWith(".255") == true || targetSingleIp == "255.255.255.255"
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 600.dp
 
@@ -163,37 +218,45 @@ fun SenderScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp),
+                .padding(horizontal = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            TopUnderlineTabs(
-                options = sourceOptions,
-                selectedValue = audioSourceType,
-                enabled = !isTransmitting,
-                onSelect = onAudioSourceChange,
-                modifier = Modifier.widthIn(max = if (isWideScreen) 760.dp else 420.dp)
-            )
+            if (phoneMediaMode != PhoneMediaMode.VIDEO) {
+                TopUnderlineTabs(
+                    options = sourceOptions,
+                    selectedValue = audioSourceType,
+                    enabled = !isTransmitting,
+                    onSelect = onAudioSourceChange,
+                    modifier = Modifier.widthIn(max = if (isWideScreen) 760.dp else 440.dp)
+                )
+            }
 
             Box(
                 modifier = Modifier
-                    .widthIn(max = if (isWideScreen) 760.dp else 420.dp)
+                    .widthIn(max = if (isWideScreen) 760.dp else 440.dp)
                     .fillMaxWidth()
-                    .padding(vertical = 24.dp)
+                    .padding(vertical = 18.dp)
             ) {
                 if (isWideScreen) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(32.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(28.dp),
+                        verticalAlignment = Alignment.Top
                     ) {
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
+                            PhoneMediaModeSelector(
+                                selectedMode = phoneMediaMode,
+                                enabled = !isTransmitting,
+                                onSelectMode = onPhoneMediaModeChange
+                            )
+
                             IpAddressField(
                                 ip = targetIp,
-                                placeholder = "IP(s) do receptor (ex: 192.168.1.15)",
+                                placeholder = "IP do PC ou telemóvel (ex: 192.168.1.15)",
                                 isValidIp = isValidIp,
                                 enabled = !isTransmitting,
                                 testTag = "target_ip_input",
@@ -210,6 +273,23 @@ fun SenderScreen(
                                     Toast.makeText(context, "Modo Broadcast (todos na rede)", Toast.LENGTH_SHORT).show()
                                 }
                             )
+
+                            AnimatedVisibility(visible = phoneMediaMode != PhoneMediaMode.AUDIO) {
+                                RemoteControlConfigCard(
+                                    enabled = !isTransmitting,
+                                    isRemoteControlEnabled = remoteControlEnabled,
+                                    isAccessibilityEnabled = isAccessibilityEnabled,
+                                    isBroadcastTarget = isBroadcastIp,
+                                    onToggle = { checked ->
+                                        if (checked) {
+                                            showRemoteControlDialog = true
+                                        } else {
+                                            onRemoteControlToggle(false)
+                                        }
+                                    },
+                                    onOpenAccessibilitySettings = onOpenAccessibilitySettings
+                                )
+                            }
                         }
 
                         Column(
@@ -220,7 +300,7 @@ fun SenderScreen(
                             StudioActionButton(
                                 isActive = isTransmitting,
                                 isEnabled = isValidIp,
-                                idleLabel = "Emitir",
+                                idleLabel = if (phoneMediaMode == PhoneMediaMode.AUDIO) "Emitir" else "Partilhar",
                                 pulseColor = activeGreen,
                                 testTag = if (isTransmitting) "stop_sender_button" else "start_sender_button",
                                 onClick = { if (isTransmitting) onStopClick() else onStartClick() }
@@ -231,6 +311,16 @@ fun SenderScreen(
                                 errorMessage = errorMessage
                             )
                             if (isTransmitting) {
+                                LiveStreamTelemetryCard(
+                                    phoneMediaMode = phoneMediaMode,
+                                    isMuted = isMuted,
+                                    audioPeakLevel = audioPeakLevel,
+                                    packetsSentCount = packetsSentCount,
+                                    videoFramesSentCount = videoFramesSentCount,
+                                    activeColor = activeGreen
+                                )
+                            }
+                            if (isTransmitting && phoneMediaMode != PhoneMediaMode.VIDEO) {
                                 SenderMutePill(
                                     isMuted = isMuted,
                                     isMic = audioSourceType == AudioSourceType.MICROPHONE,
@@ -243,15 +333,21 @@ fun SenderScreen(
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(20.dp)
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        PhoneMediaModeSelector(
+                            selectedMode = phoneMediaMode,
+                            enabled = !isTransmitting,
+                            onSelectMode = onPhoneMediaModeChange
+                        )
+
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             IpAddressField(
                                 ip = targetIp,
-                                placeholder = "IP(s) do receptor (ex: 192.168.1.15)",
+                                placeholder = "IP do PC ou telemóvel (ex: 192.168.1.15)",
                                 isValidIp = isValidIp,
                                 enabled = !isTransmitting,
                                 testTag = "target_ip_input",
@@ -270,14 +366,31 @@ fun SenderScreen(
                             )
                         }
 
+                        AnimatedVisibility(visible = phoneMediaMode != PhoneMediaMode.AUDIO) {
+                            RemoteControlConfigCard(
+                                enabled = !isTransmitting,
+                                isRemoteControlEnabled = remoteControlEnabled,
+                                isAccessibilityEnabled = isAccessibilityEnabled,
+                                isBroadcastTarget = isBroadcastIp,
+                                onToggle = { checked ->
+                                    if (checked) {
+                                        showRemoteControlDialog = true
+                                    } else {
+                                        onRemoteControlToggle(false)
+                                    }
+                                },
+                                onOpenAccessibilitySettings = onOpenAccessibilitySettings
+                            )
+                        }
+
                         StudioActionButton(
                             isActive = isTransmitting,
                             isEnabled = isValidIp,
-                            idleLabel = "Emitir",
+                            idleLabel = if (phoneMediaMode == PhoneMediaMode.AUDIO) "Emitir" else "Partilhar",
                             pulseColor = activeGreen,
                             testTag = if (isTransmitting) "stop_sender_button" else "start_sender_button",
                             onClick = { if (isTransmitting) onStopClick() else onStartClick() },
-                            modifier = Modifier.padding(top = 4.dp)
+                            modifier = Modifier.padding(top = 2.dp)
                         )
 
                         StatusPill(
@@ -287,6 +400,17 @@ fun SenderScreen(
                         )
 
                         if (isTransmitting) {
+                            LiveStreamTelemetryCard(
+                                phoneMediaMode = phoneMediaMode,
+                                isMuted = isMuted,
+                                audioPeakLevel = audioPeakLevel,
+                                packetsSentCount = packetsSentCount,
+                                videoFramesSentCount = videoFramesSentCount,
+                                activeColor = activeGreen
+                            )
+                        }
+
+                        if (isTransmitting && phoneMediaMode != PhoneMediaMode.VIDEO) {
                             SenderMutePill(
                                 isMuted = isMuted,
                                 isMic = audioSourceType == AudioSourceType.MICROPHONE,
@@ -294,6 +418,372 @@ fun SenderScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneMediaModeSelector(
+    selectedMode: PhoneMediaMode,
+    enabled: Boolean,
+    onSelectMode: (PhoneMediaMode) -> Unit
+) {
+    val items = listOf(
+        Triple(PhoneMediaMode.AUDIO, "Áudio", Icons.Rounded.GraphicEq),
+        Triple(PhoneMediaMode.AUDIO_VIDEO, "Áudio + Ecrã", Icons.Rounded.PresentToAll),
+        Triple(PhoneMediaMode.VIDEO, "Só Ecrã", Icons.Rounded.ScreenShare)
+    )
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.6f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            items.forEach { (mode, label, icon) ->
+                val isSelected = mode == selectedMode
+                val bgColor by animateColorAsState(
+                    targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                    label = "phoneModeBg"
+                )
+                val fgColor by animateColorAsState(
+                    targetValue = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    label = "phoneModeFg"
+                )
+                val tag = when (mode) {
+                    PhoneMediaMode.AUDIO -> "phone_media_audio"
+                    PhoneMediaMode.AUDIO_VIDEO -> "phone_media_audio_video"
+                    PhoneMediaMode.VIDEO -> "phone_media_video"
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = bgColor,
+                    border = if (isSelected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = enabled) { onSelectMode(mode) }
+                        .testTag(tag)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = fgColor,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = fgColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteControlConfigCard(
+    enabled: Boolean,
+    isRemoteControlEnabled: Boolean,
+    isAccessibilityEnabled: Boolean,
+    isBroadcastTarget: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isRemoteControlEnabled && isAccessibilityEnabled) {
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        ),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (isRemoteControlEnabled && isAccessibilityEnabled) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Mouse,
+                                contentDescription = null,
+                                tint = if (isRemoteControlEnabled && isAccessibilityEnabled) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                },
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Controlo remoto pelo PC",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = when {
+                                !isRemoteControlEnabled -> "Permite clicar e escrever a partir do PC"
+                                isAccessibilityEnabled -> "Serviço de Acessibilidade pronto"
+                                else -> "Requer activar Acessibilidade no Android"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isRemoteControlEnabled && !isAccessibilityEnabled) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+
+                Switch(
+                    checked = isRemoteControlEnabled,
+                    onCheckedChange = onToggle,
+                    enabled = enabled,
+                    modifier = Modifier.testTag("remote_control_switch")
+                )
+            }
+
+            if (isRemoteControlEnabled && !isAccessibilityEnabled) {
+                OutlinedButton(
+                    onClick = onOpenAccessibilitySettings,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("open_accessibility_settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AccessibilityNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Activar SinalLivre em Acessibilidade",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            } else if (isRemoteControlEnabled && isAccessibilityEnabled) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "O PC pode interagir com este ecrã durante a sessão.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+
+            if (isBroadcastTarget) {
+                Text(
+                    text = "Nota: a partilha de ecrã usa TCP directo e ligará ao IP específico do PC.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteControlConsentDialog(
+    isAccessibilityEnabled: Boolean,
+    onConfirmEnable: (openAccessibilitySettings: Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.TouchApp,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = {
+            Text(
+                text = "Controlo remoto pelo computador",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Para controlar o telemóvel com o rato e teclado do PC durante a partilha de ecrã, o Android exige uma autorização explícita:",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "1. Sem cabo (Acessibilidade)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Active «SinalLivre (Controlo Remoto)» em Definições > Acessibilidade. Permite toques, deslizes, Voltar, Início e texto.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "2. Alternativa avançada (ADB)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Se preferir não usar Acessibilidade, pode controlar por USB/Wi-Fi via ADB (Depuração USB activada).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirmEnable(!isAccessibilityEnabled) },
+                modifier = Modifier.testTag("confirm_remote_control_button")
+            ) {
+                Text(if (isAccessibilityEnabled) "Activar" else "Activar e abrir Acessibilidade")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar")
+            }
+        }
+    )
+}
+
+@Composable
+private fun LiveStreamTelemetryCard(
+    phoneMediaMode: PhoneMediaMode,
+    isMuted: Boolean,
+    audioPeakLevel: Float,
+    packetsSentCount: Long,
+    videoFramesSentCount: Long,
+    activeColor: androidx.compose.ui.graphics.Color
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (phoneMediaMode != PhoneMediaMode.VIDEO) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AudioSignalMeter(
+                        peakLevel = audioPeakLevel,
+                        isActive = true,
+                        isMuted = isMuted,
+                        activeColor = activeColor
+                    )
+                    Text(
+                        text = "$packetsSentCount pct",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = JetBrainsMono,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                Text(
+                    text = "Ecrã em directo",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (phoneMediaMode != PhoneMediaMode.AUDIO) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "$videoFramesSentCount frames",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMono,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
                 }
             }
         }

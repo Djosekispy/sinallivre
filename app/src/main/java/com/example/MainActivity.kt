@@ -11,6 +11,7 @@ import android.graphics.drawable.Icon as AndroidIcon
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -82,6 +83,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.AudioConstants
 import com.example.audio.PcMediaMode
+import com.example.audio.PhoneMediaMode
 import com.example.service.AudioBridgeTileService
 import com.example.service.AudioSourceType
 import com.example.ui.components.ChannelsScreen
@@ -117,9 +119,17 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
-        val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
-        if (recordAudioGranted) {
-            if (viewModel.audioSourceType.value == AudioSourceType.MICROPHONE) {
+        val needsMic = viewModel.phoneMediaMode.value != PhoneMediaMode.VIDEO &&
+            viewModel.audioSourceType.value == AudioSourceType.MICROPHONE
+        val needsAudioPerm = viewModel.phoneMediaMode.value != PhoneMediaMode.VIDEO
+        val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: (
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+
+        if (!needsAudioPerm || recordAudioGranted) {
+            val needsProjection = viewModel.audioSourceType.value == AudioSourceType.SYSTEM_AUDIO ||
+                viewModel.phoneMediaMode.value != PhoneMediaMode.AUDIO
+            if (!needsProjection && needsMic) {
                 viewModel.startSender(-1, null)
             } else {
                 requestMediaProjection()
@@ -160,6 +170,7 @@ class MainActivity : ComponentActivity() {
                         onRequestStopSender = { viewModel.stopSender() },
                         onRequestStartReceiver = { viewModel.startReceiver() },
                         onRequestStopReceiver = { viewModel.stopReceiver() },
+                        onOpenAccessibilitySettings = { openAccessibilitySettings() },
                         onRequestAddQuickTile = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             { requestAddQuickSettingsTile() }
                         } else {
@@ -171,10 +182,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshAccessibilityStatus()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleTileLaunchIntent(intent)
+    }
+
+    private fun openAccessibilitySettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        } catch (_: Exception) {
+            Toast.makeText(this, "Abra Definições > Acessibilidade no dispositivo.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun handleTileLaunchIntent(intent: Intent?) {
@@ -211,8 +235,9 @@ class MainActivity : ComponentActivity() {
 
     private fun checkPermissionsAndStartSender() {
         val permissionsToRequest = mutableListOf<String>()
+        val needsAudio = viewModel.phoneMediaMode.value != PhoneMediaMode.VIDEO
 
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (needsAudio && ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             permissionsToRequest.add(Manifest.permission.RECORD_AUDIO)
         }
 
@@ -225,7 +250,9 @@ class MainActivity : ComponentActivity() {
         if (permissionsToRequest.isNotEmpty()) {
             permissionLauncher.launch(permissionsToRequest.toTypedArray())
         } else {
-            if (viewModel.audioSourceType.value == AudioSourceType.MICROPHONE) {
+            val needsProjection = viewModel.audioSourceType.value == AudioSourceType.SYSTEM_AUDIO ||
+                viewModel.phoneMediaMode.value != PhoneMediaMode.AUDIO
+            if (!needsProjection && viewModel.audioSourceType.value == AudioSourceType.MICROPHONE) {
                 viewModel.startSender(-1, null)
             } else {
                 requestMediaProjection()
@@ -250,6 +277,7 @@ fun AudioBridgeApp(
     onRequestStopSender: () -> Unit,
     onRequestStartReceiver: () -> Unit,
     onRequestStopReceiver: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit = {},
     onRequestAddQuickTile: (() -> Unit)? = null
 ) {
     val selectedMode by viewModel.selectedMode.collectAsStateWithLifecycle()
@@ -265,6 +293,11 @@ fun AudioBridgeApp(
     val isDiscovering by viewModel.isDiscovering.collectAsStateWithLifecycle()
     val isAnnouncing by viewModel.isAnnouncing.collectAsStateWithLifecycle()
     val audioSourceType by viewModel.audioSourceType.collectAsStateWithLifecycle()
+    val phoneMediaMode by viewModel.phoneMediaMode.collectAsStateWithLifecycle()
+    val videoFramesSentCount by viewModel.videoFramesSentCount.collectAsStateWithLifecycle()
+    val remoteControlEnabled by viewModel.remoteControlEnabled.collectAsStateWithLifecycle()
+    val remoteControlActive by viewModel.remoteControlActive.collectAsStateWithLifecycle()
+    val isAccessibilityEnabled by viewModel.isAccessibilityEnabled.collectAsStateWithLifecycle()
 
     val isTransmitting by viewModel.isTransmitting.collectAsStateWithLifecycle()
     val isSenderMuted by viewModel.isSenderMuted.collectAsStateWithLifecycle()
@@ -357,6 +390,25 @@ fun AudioBridgeApp(
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onBackground
                         )
+                        if (isTransmitting || isReceiving) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                                )
+                            ) {
+                                Text(
+                                    text = if (isTransmitting) "EMISSÃO" else "ACTIVO",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
                 },
                 actions = {
@@ -403,12 +455,20 @@ fun AudioBridgeApp(
                         isMuted = isSenderMuted,
                         audioPeakLevel = senderPeakLevel,
                         packetsSentCount = senderPacketsCount,
+                        videoFramesSentCount = videoFramesSentCount,
                         errorMessage = senderError,
                         audioSourceType = audioSourceType,
+                        phoneMediaMode = phoneMediaMode,
+                        remoteControlEnabled = remoteControlEnabled,
+                        remoteControlActive = remoteControlActive,
+                        isAccessibilityEnabled = isAccessibilityEnabled,
                         onIpChange = viewModel::setTargetIp,
                         onBroadcastClick = viewModel::setBroadcastTarget,
                         onQrScanned = viewModel::applyScannedQrTarget,
                         onAudioSourceChange = viewModel::setAudioSourceType,
+                        onPhoneMediaModeChange = viewModel::setPhoneMediaMode,
+                        onRemoteControlToggle = viewModel::setRemoteControlEnabled,
+                        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                         onToggleMute = viewModel::toggleSenderMute,
                         onStartClick = onRequestStartSender,
                         onStopClick = onRequestStopSender
