@@ -166,7 +166,7 @@ fun QrCodeDialog(
                                 )
                             } else {
                                 Text(
-                                    text = "IP indisponível",
+                                    text = "Endereço indisponível",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = Color(0xFF334155)
                                 )
@@ -290,8 +290,8 @@ fun QrScannerDialog(
                                     preview,
                                     imageAnalysis
                                 )
-                            } catch (e: Exception) {
-                                cameraError = "Não foi possível abrir a câmara: ${e.localizedMessage ?: "erro"}"
+                            } catch (_: Exception) {
+                                cameraError = "Não foi possível abrir a câmara."
                             }
                         }, ContextCompat.getMainExecutor(ctx))
 
@@ -406,7 +406,7 @@ fun QrScannerDialog(
                             color = Color.Black.copy(alpha = 0.72f)
                         ) {
                             Text(
-                                text = "Aponte para o QR Code do Receptor",
+                                text = "Aponte para o código QR",
                                 color = Color.White,
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp)

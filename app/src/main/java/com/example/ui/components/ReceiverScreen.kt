@@ -110,19 +110,19 @@ fun ReceiverScreen(
 
     val statusText = when {
         isActuallyReceiving && isComputerMode && isVideoReceiving && activePcMediaMode == PcMediaMode.VIDEO ->
-            "A receber vídeo do PC"
+            "A ver o computador"
         isActuallyReceiving && isComputerMode && isVideoReceiving ->
-            "A receber vídeo e áudio"
-        isActuallyReceiving && isComputerMode -> "A receber do PC"
-        isActuallyReceiving -> "A receber áudio"
+            "A receber som e ecrã"
+        isActuallyReceiving && isComputerMode -> "A receber do computador"
+        isActuallyReceiving -> "A receber som"
         isConnecting -> "A ligar ao computador..."
         isReceiving && isComputerMode && activePcMediaMode == PcMediaMode.VIDEO ->
-            "Aguardar vídeo do PC"
-        isReceiving && isComputerMode -> "Aguardar transmissão do PC"
-        isReceiving && isAnnouncing -> "Visível na rede"
-        isReceiving -> "À espera de emissor"
-        errorMessage != null -> "Erro de ligação"
-        else -> "Inactivo"
+            "A aguardar ecrã do computador"
+        isReceiving && isComputerMode -> "A aguardar computador"
+        isReceiving && isAnnouncing -> "Visível para outros"
+        isReceiving -> "À espera de ligação"
+        errorMessage != null -> "Não foi possível ligar"
+        else -> "Desligado"
     }
 
     val sourceOptions = listOf(
@@ -278,7 +278,7 @@ fun ReceiverScreen(
                             if (isComputerMode) {
                                 IpAddressField(
                                     ip = pcIp,
-                                    placeholder = "IP do computador (ex: 192.168.1.10)",
+                                    placeholder = "Endereço do computador",
                                     isValidIp = isValidPcIp,
                                     enabled = !isReceiving,
                                     testTag = "pc_ip_input",
@@ -332,7 +332,7 @@ fun ReceiverScreen(
                         if (isComputerMode) {
                             IpAddressField(
                                 ip = pcIp,
-                                placeholder = "IP do computador (ex: 192.168.1.10)",
+                                placeholder = "Endereço do computador",
                                 isValidIp = isValidPcIp,
                                 enabled = !isReceiving,
                                 testTag = "pc_ip_input",
@@ -393,9 +393,9 @@ private fun LocalIpCard(
             .clip(RoundedCornerShape(16.dp))
             .clickable {
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("IP SinalLivre", localIp)
+                val clip = ClipData.newPlainText("Endereço SinalLivre", localIp)
                 clipboard.setPrimaryClip(clip)
-                Toast.makeText(context, "IP copiado", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Endereço copiado", Toast.LENGTH_SHORT).show()
             }
     ) {
         Row(
@@ -407,7 +407,7 @@ private fun LocalIpCard(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "O seu IP",
+                    text = "Endereço deste telemóvel",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

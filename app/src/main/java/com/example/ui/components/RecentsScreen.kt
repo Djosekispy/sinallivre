@@ -301,9 +301,8 @@ private fun RecentListItem(
                     color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "$typeLabel • ${item.ip}",
+                    text = typeLabel,
                     style = MaterialTheme.typography.bodySmall,
-                    fontFamily = JetBrainsMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

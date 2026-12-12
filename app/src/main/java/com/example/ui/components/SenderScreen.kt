@@ -137,7 +137,7 @@ fun SenderScreen(
             onQrDetected = { parsed ->
                 showQrScanner = false
                 onQrScanned(parsed)
-                Toast.makeText(context, "IP lido: ${parsed.ip}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Dispositivo adicionado", Toast.LENGTH_SHORT).show()
             },
             onDismiss = { showQrScanner = false }
         )
@@ -180,17 +180,17 @@ fun SenderScreen(
         isTransmitting && phoneMediaMode == PhoneMediaMode.VIDEO ->
             if (remoteControlActive) "A partilhar ecrã • Controlo activo" else "A partilhar ecrã"
         isTransmitting && phoneMediaMode == PhoneMediaMode.AUDIO_VIDEO && isMuted ->
-            "Ecrã em directo (áudio silenciado)"
+            "Ecrã em directo (som silenciado)"
         isTransmitting && phoneMediaMode == PhoneMediaMode.AUDIO_VIDEO ->
-            if (remoteControlActive) "Ecrã + áudio • Controlo activo" else "A partilhar ecrã e áudio"
+            if (remoteControlActive) "Ecrã e som • Controlo activo" else "A partilhar ecrã e som"
         isTransmitting && isMuted -> "Emissão silenciada"
         isSilentCapture && audioSourceType == AudioSourceType.SYSTEM_AUDIO ->
-            "Sem áudio do sistema (reproduza média ou verifique DRM)"
+            "Sem som (reproduza música ou vídeo)"
         isSilentCapture -> "Sem som no microfone"
-        isTransmitting && audioSourceType == AudioSourceType.MICROPHONE -> "A transmitir voz"
-        isTransmitting -> "A transmitir áudio"
-        errorMessage != null -> "Erro de ligação"
-        else -> "Pronto para emitir"
+        isTransmitting && audioSourceType == AudioSourceType.MICROPHONE -> "A transmitir microfone"
+        isTransmitting -> "A transmitir som"
+        errorMessage != null -> "Não foi possível ligar"
+        else -> "Pronto"
     }
 
     val sourceOptions = listOf(
@@ -256,7 +256,7 @@ fun SenderScreen(
 
                             IpAddressField(
                                 ip = targetIp,
-                                placeholder = "IP do PC ou telemóvel (ex: 192.168.1.15)",
+                                placeholder = "Endereço do computador ou telemóvel",
                                 isValidIp = isValidIp,
                                 enabled = !isTransmitting,
                                 testTag = "target_ip_input",
@@ -267,10 +267,11 @@ fun SenderScreen(
 
                             SenderQuickActionsRow(
                                 enabled = !isTransmitting,
+                                showBroadcast = phoneMediaMode == PhoneMediaMode.AUDIO,
                                 onScanQrClick = onOpenQrScanner,
                                 onBroadcastClick = {
                                     onBroadcastClick()
-                                    Toast.makeText(context, "Modo Broadcast (todos na rede)", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Partilha para toda a rede Wi-Fi", Toast.LENGTH_SHORT).show()
                                 }
                             )
 
@@ -279,7 +280,6 @@ fun SenderScreen(
                                     enabled = !isTransmitting,
                                     isRemoteControlEnabled = remoteControlEnabled,
                                     isAccessibilityEnabled = isAccessibilityEnabled,
-                                    isBroadcastTarget = isBroadcastIp,
                                     onToggle = { checked ->
                                         if (checked) {
                                             showRemoteControlDialog = true
@@ -347,7 +347,7 @@ fun SenderScreen(
                         ) {
                             IpAddressField(
                                 ip = targetIp,
-                                placeholder = "IP do PC ou telemóvel (ex: 192.168.1.15)",
+                                placeholder = "Endereço do computador ou telemóvel",
                                 isValidIp = isValidIp,
                                 enabled = !isTransmitting,
                                 testTag = "target_ip_input",
@@ -358,10 +358,11 @@ fun SenderScreen(
 
                             SenderQuickActionsRow(
                                 enabled = !isTransmitting,
+                                showBroadcast = phoneMediaMode == PhoneMediaMode.AUDIO,
                                 onScanQrClick = onOpenQrScanner,
                                 onBroadcastClick = {
                                     onBroadcastClick()
-                                    Toast.makeText(context, "Modo Broadcast (todos na rede)", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Partilha para toda a rede Wi-Fi", Toast.LENGTH_SHORT).show()
                                 }
                             )
                         }
@@ -371,7 +372,6 @@ fun SenderScreen(
                                 enabled = !isTransmitting,
                                 isRemoteControlEnabled = remoteControlEnabled,
                                 isAccessibilityEnabled = isAccessibilityEnabled,
-                                isBroadcastTarget = isBroadcastIp,
                                 onToggle = { checked ->
                                     if (checked) {
                                         showRemoteControlDialog = true
@@ -509,7 +509,6 @@ private fun RemoteControlConfigCard(
     enabled: Boolean,
     isRemoteControlEnabled: Boolean,
     isAccessibilityEnabled: Boolean,
-    isBroadcastTarget: Boolean,
     onToggle: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit
 ) {
@@ -568,16 +567,16 @@ private fun RemoteControlConfigCard(
 
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = "Controlo remoto pelo PC",
+                            text = "Controlar pelo computador",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = when {
-                                !isRemoteControlEnabled -> "Permite clicar e escrever a partir do PC"
-                                isAccessibilityEnabled -> "Serviço de Acessibilidade pronto"
-                                else -> "Requer activar Acessibilidade no Android"
+                                !isRemoteControlEnabled -> "Usar o rato e o teclado do PC"
+                                isAccessibilityEnabled -> "Pronto para controlar"
+                                else -> "Falta activar nas definições"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (isRemoteControlEnabled && !isAccessibilityEnabled) {
@@ -613,7 +612,7 @@ private fun RemoteControlConfigCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Activar SinalLivre em Acessibilidade",
+                        text = "Permitir nas definições",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -629,19 +628,11 @@ private fun RemoteControlConfigCard(
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = "O PC pode interagir com este ecrã durante a sessão.",
+                        text = "Controlo remoto activo durante a partilha.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.secondary
                     )
                 }
-            }
-
-            if (isBroadcastTarget) {
-                Text(
-                    text = "Nota: a partilha de ecrã usa TCP directo e ligará ao IP específico do PC.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
     }
@@ -664,55 +655,24 @@ private fun RemoteControlConsentDialog(
         },
         title = {
             Text(
-                text = "Controlo remoto pelo computador",
+                text = "Controlar pelo computador",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Para controlar o telemóvel com o rato e teclado do PC durante a partilha de ecrã, o Android exige uma autorização explícita:",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "1. Sem cabo (Acessibilidade)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Active «SinalLivre (Controlo Remoto)» em Definições > Acessibilidade. Permite toques, deslizes, Voltar, Início e texto.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "2. Alternativa avançada (ADB)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = "Se preferir não usar Acessibilidade, pode controlar por USB/Wi-Fi via ADB (Depuração USB activada).",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
+            Text(
+                text = "Para usar o rato e o teclado do computador no telemóvel, active o SinalLivre nas definições de Acessibilidade.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         },
         confirmButton = {
             Button(
                 onClick = { onConfirmEnable(!isAccessibilityEnabled) },
                 modifier = Modifier.testTag("confirm_remote_control_button")
             ) {
-                Text(if (isAccessibilityEnabled) "Activar" else "Activar e abrir Acessibilidade")
+                Text(if (isAccessibilityEnabled) "Activar" else "Abrir definições")
             }
         },
         dismissButton = {
@@ -746,45 +706,36 @@ private fun LiveStreamTelemetryCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (phoneMediaMode != PhoneMediaMode.VIDEO) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    AudioSignalMeter(
-                        peakLevel = audioPeakLevel,
-                        isActive = true,
-                        isMuted = isMuted,
-                        activeColor = activeColor
-                    )
-                    Text(
-                        text = "$packetsSentCount pct",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = JetBrainsMono,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                AudioSignalMeter(
+                    peakLevel = audioPeakLevel,
+                    isActive = true,
+                    isMuted = isMuted,
+                    activeColor = activeColor
+                )
             } else {
                 Text(
                     text = "Ecrã em directo",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
 
-            if (phoneMediaMode != PhoneMediaMode.AUDIO) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.primaryContainer
-                ) {
-                    Text(
-                        text = "$videoFramesSentCount frames",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMono,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.primaryContainer
+            ) {
+                Text(
+                    text = when {
+                        phoneMediaMode == PhoneMediaMode.VIDEO -> "Ao vivo"
+                        isMuted -> "Silenciado"
+                        phoneMediaMode == PhoneMediaMode.AUDIO_VIDEO -> "Ecrã e som"
+                        else -> "Ao vivo"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
             }
         }
     }
@@ -793,6 +744,7 @@ private fun LiveStreamTelemetryCard(
 @Composable
 private fun SenderQuickActionsRow(
     enabled: Boolean,
+    showBroadcast: Boolean = true,
     onScanQrClick: () -> Unit,
     onBroadcastClick: () -> Unit
 ) {
@@ -803,7 +755,7 @@ private fun SenderQuickActionsRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         QuickActionPill(
-            label = "Ler QR",
+            label = "Ler código QR",
             icon = Icons.Rounded.QrCodeScanner,
             enabled = enabled,
             onClick = onScanQrClick,
@@ -811,15 +763,17 @@ private fun SenderQuickActionsRow(
                 .weight(1f)
                 .testTag("scan_qr_button")
         )
-        QuickActionPill(
-            label = "Broadcast",
-            icon = Icons.Rounded.CellTower,
-            enabled = enabled,
-            onClick = onBroadcastClick,
-            modifier = Modifier
-                .weight(1f)
-                .testTag("broadcast_ip_button")
-        )
+        if (showBroadcast) {
+            QuickActionPill(
+                label = "Todos na rede",
+                icon = Icons.Rounded.CellTower,
+                enabled = enabled,
+                onClick = onBroadcastClick,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("broadcast_ip_button")
+            )
+        }
     }
 }
 

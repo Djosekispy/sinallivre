@@ -97,9 +97,9 @@ fun ChannelsScreen(
                             )
                             Text(
                                 text = if (discoveredChannels.isEmpty()) {
-                                    "A procurar dispositivos Wi-Fi..."
+                                    "A procurar dispositivos..."
                                 } else {
-                                    "${discoveredChannels.size} canal(is) detectado(s)"
+                                    "${discoveredChannels.size} dispositivo(s)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -166,13 +166,13 @@ fun ChannelsScreen(
                                 }
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Text(
-                                    text = "Nenhum canal encontrado",
+                                    text = "Nenhum dispositivo encontrado",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Certifique-se de que o outro telemóvel está em Modo Público ou que o script do PC está activo na mesma rede Wi-Fi.",
+                                    text = "Confirme que os outros dispositivos estão no mesmo Wi-Fi com o SinalLivre aberto.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     textAlign = TextAlign.Center
@@ -322,9 +322,8 @@ private fun ChannelListItem(
                     color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "$sourceLabel • ${channel.ip}",
+                    text = sourceLabel,
                     style = MaterialTheme.typography.bodySmall,
-                    fontFamily = JetBrainsMono,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }

@@ -234,28 +234,52 @@ object NetworkUtils {
     }
 
     /**
-     * Cria um Socket TCP vinculado à rede Wi-Fi activa para garantir tráfego local sem desvio pelos dados móveis.
+     * Cria um Socket TCP associado à rede Wi-Fi ou Hotspot activa para garantir tráfego local.
      */
     fun createBoundTcpSocket(context: Context, targetIp: String): Socket {
-        val socket = Socket()
+        if (targetIp.startsWith("127.")) {
+            return Socket()
+        }
         val matchingInterfaceAddr = findMatchingLocalIpv4(listOf(targetIp))
+        val wifiIp = try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val ip = wm?.connectionInfo?.ipAddress ?: 0
+            if (ip != 0) {
+                String.format(
+                    Locale.US,
+                    "%d.%d.%d.%d",
+                    ip and 0xff,
+                    ip shr 8 and 0xff,
+                    ip shr 16 and 0xff,
+                    ip shr 24 and 0xff
+                )
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+
+        val isHotspotTarget = matchingInterfaceAddr != null &&
+            wifiIp != null &&
+            matchingInterfaceAddr.hostAddress != wifiIp
+
+        if (!isHotspotTarget) {
+            val wifiNetwork = findWifiNetwork(context)
+            if (wifiNetwork != null) {
+                try {
+                    return wifiNetwork.socketFactory.createSocket()
+                } catch (e: Exception) {
+                    Log.w(TAG, "wifiNetwork.socketFactory (TCP) falhou: ${e.message}")
+                }
+            }
+        }
+
+        val socket = Socket()
         if (matchingInterfaceAddr != null) {
             try {
                 socket.bind(InetSocketAddress(matchingInterfaceAddr, 0))
             } catch (e: Exception) {
                 Log.w(TAG, "Falha ao vincular Socket TCP a ${matchingInterfaceAddr.hostAddress}: ${e.message}")
-            }
-        }
-        val wifiNetwork = findWifiNetwork(context)
-        if (wifiNetwork != null) {
-            val shouldBindWifi = matchingInterfaceAddr == null ||
-                matchingInterfaceAddr.hostAddress == getLocalIpAddress(context)
-            if (shouldBindWifi) {
-                try {
-                    wifiNetwork.bindSocket(socket)
-                } catch (e: Exception) {
-                    Log.w(TAG, "wifiNetwork.bindSocket (TCP) falhou: ${e.message}")
-                }
             }
         }
         return socket

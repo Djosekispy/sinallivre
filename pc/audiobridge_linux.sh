@@ -7,7 +7,7 @@
 #   ./audiobridge_linux.sh              -> PC -> Telemóvel(is) (Servidor + aba Canais)
 #   ./audiobridge_linux.sh --connect IP -> Envia directamente para 1 ou mais IPs (ex: IP1,IP2)
 #   ./audiobridge_linux.sh --mic        -> Cria microfone virtual "AudioBridge_Microfone" no Linux
-#   ./audiobridge_linux.sh --gui        -> Abre a janela/ícone gráfico com Reload de IP
+#   ./audiobridge_linux.sh --gui        -> Abre a janela gráfica
 #   ./audiobridge_linux.sh --install    -> Instala no sistema com ícone clicável
 #   ./audiobridge_linux.sh --uninstall  -> Remove a instalação e os atalhos locais
 # ==============================================================================
@@ -27,6 +27,7 @@ DESKTOP_FILENAME="audiobridge.desktop"
 
 PORT="${PORT:-5000}"
 VIDEO_PORT="${VIDEO_PORT:-5002}"
+PHONE_SCREEN_PORT="${PHONE_SCREEN_PORT:-5003}"
 PC_MIC_PORT="${PC_MIC_PORT:-5004}"
 BEACON_PORT=5001
 PC_NAME="$(hostname 2>/dev/null || echo 'Linux-PC')"
@@ -48,26 +49,24 @@ usage() {
 Uso: $0 [OPÇÃO]
 
 Modos de execução:
-  (sem argumentos)      PC -> Telemóvel(is) no terminal (Descoberta na aba Canais)
-  --gui                 Abre a interface gráfica com selector Áudio/Vídeo, Ecrã do Telemóvel e Modo TV
-  --tv                  Abre directamente o Modo TV (Monitorizar vários PCs na rede)
-  --receive-screen      Abre o visor do ecrã do telemóvel com controlo remoto (porta vídeo $VIDEO_PORT)
-  --interactive         Menu interactivo no terminal com opção de Reload de IP e Conteúdo
-  --connect IP1,IP2     Envia áudio directamente para os IPs indicados
-  --mic                 Recebe áudio do telemóvel (Altifalantes + Microfone virtual AudioBridge_Microfone)
-  --audio               Transmite só áudio do PC (padrão)
-  --audio-video         Transmite áudio + vídeo (ecrã do PC via ffmpeg)
-  --video               Transmite só vídeo (ecrã do PC via ffmpeg)
+  (sem argumentos)      PC -> Telemóveis no terminal
+  --gui                 Abre a janela principal do SinalLivre PC
+  --tv                  Abre o Modo TV (ver vários computadores na mesma rede)
+  --receive-screen      Abre a janela para ver e controlar o ecrã do telemóvel
+  --interactive         Menu interactivo no terminal
+  --connect END1,END2   Envia som directamente para os endereços indicados
+  --mic                 Recebe som do telemóvel no computador
+  --audio               Partilha só som do computador (padrão)
+  --audio-video         Partilha som e ecrã do computador
+  --video               Partilha só ecrã do computador
   --content MODO        Define o conteúdo: audio, audio_video ou video
-  --pin CÓDIGO          Define um PIN opcional de sala para proteger a visualização no Modo TV
-  --device FONTE        Define manualmente a saída (sink) ou fonte monitor PulseAudio/PipeWire
-  --port PORTA          Porta TCP/UDP de áudio (padrão: 5000)
-  --video-port PORTA    Porta TCP de vídeo (padrão: 5002)
-  --name NOME           Nome do computador anunciado na rede (padrão: $PC_NAME)
+  --pin CÓDIGO          Define um PIN opcional para proteger a partilha da sala
+  --device FONTE        Define manualmente a saída de som do sistema
+  --name NOME           Nome deste computador visível na rede (padrão: $PC_NAME)
 
 Instalação no sistema:
-  --install             Instala o AudioBridge em ~/.local e cria ícone clicável
-  --uninstall           Remove o AudioBridge instalado e o ícone clicável
+  --install             Instala o SinalLivre no sistema e cria ícone
+  --uninstall           Remove o SinalLivre instalado
   -h, --help            Mostra esta ajuda
 EOF
 }
@@ -149,6 +148,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --video-port)
             VIDEO_PORT="${2:-5002}"
+            shift 2
+            ;;
+        --phone-screen-port)
+            PHONE_SCREEN_PORT="${2:-5003}"
             shift 2
             ;;
         --name)
@@ -487,7 +490,7 @@ if [[ "$MODE" == "gui" || "$MODE" == "interactive" || "$MODE" == "tv" || "$MODE"
         fi
     fi
 
-    python3 /dev/fd/3 "$LAUNCH_PY_MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" "$VIDEO_PORT" "$CONTENT_MODE" "$PC_MIC_PORT" "$ROOM_PIN" 3<<'PYEOF'
+    python3 /dev/fd/3 "$LAUNCH_PY_MODE" "$PORT" "$BEACON_PORT" "$PC_NAME" "$CONNECT_IPS" "$CUSTOM_DEVICE" "$INSTALLED_ICON" "$SCRIPT_PATH" "$VIDEO_PORT" "$CONTENT_MODE" "$PC_MIC_PORT" "$ROOM_PIN" "$PHONE_SCREEN_PORT" 3<<'PYEOF'
 import ipaddress
 import json
 import os
@@ -516,6 +519,7 @@ if initial_content not in ("audio", "audio_video", "video"):
     initial_content = "audio"
 default_pc_mic_port = int(sys.argv[11]) if len(sys.argv) > 11 else 5004
 initial_pin = sys.argv[12].strip() if len(sys.argv) > 12 else ""
+default_phone_screen_port = int(sys.argv[13]) if len(sys.argv) > 13 else 5003
 
 
 def pulse_env():
@@ -742,6 +746,7 @@ class LinuxAudioBridgeEngine:
         self.mic_output_mode = "both"  # "both", "speakers", "virtual_mic"
         self.port = default_port
         self.video_port = default_video_port
+        self.phone_screen_port = default_phone_screen_port
         self.pc_mic_port = default_pc_mic_port
         self.pc_name = pc_name
         self.room_pin = initial_pin
@@ -767,6 +772,7 @@ class LinuxAudioBridgeEngine:
         self._pc_mic_proc = None
         self._sock = None
         self._video_sock = None
+        self._phone_screen_sock = None
         self._pc_mic_sock = None
         self._sink_mod_id = None
         self._src_mod_id = None
@@ -821,9 +827,9 @@ class LinuxAudioBridgeEngine:
         new_ips = self.all_ips_text()
         self._beacon_wake.set()
         if old_ips != new_ips:
-            self._log(f"[↻] IP actualizado: {new_ips}")
+            self._log(f"[↻] Endereço actualizado: {new_ips}")
         else:
-            self._log(f"[↻] Rede verificada (IP actual: {new_ips})")
+            self._log(f"[↻] Ligação de rede verificada: {new_ips}")
         self._emit_update()
         return new_ips
 
@@ -922,7 +928,7 @@ class LinuxAudioBridgeEngine:
         self._beacon_wake.set()
         self.running = False
 
-        for s_attr in ("_sock", "_video_sock", "_pc_mic_sock"):
+        for s_attr in ("_sock", "_video_sock", "_phone_screen_sock", "_pc_mic_sock"):
             sock = getattr(self, s_attr, None)
             if sock is not None:
                 try:
@@ -1003,9 +1009,9 @@ class LinuxAudioBridgeEngine:
         while not self._stop_event.is_set():
             if prefix == "AUDIOBRIDGE_PC":
                 pin_flag = 1 if (self.room_pin or "").strip() else 0
-                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.beacon_media_tag()}|{self.video_port}|{self.pc_mic_port}|{pin_flag}"
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.beacon_media_tag()}|{self.video_port}|{self.pc_mic_port}|{pin_flag}|{self.phone_screen_port}"
             else:
-                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.video_port}"
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.phone_screen_port}"
             msg = raw_msg.encode("utf-8")
             ifaces = self.interfaces or get_network_interfaces()
             for _, local_ip, brd in ifaces:
@@ -1030,6 +1036,43 @@ class LinuxAudioBridgeEngine:
             self._beacon_wake.wait(timeout=2.0)
             self._beacon_wake.clear()
 
+    def _setup_phone_screen_server(self):
+        if self.on_phone_screen is None:
+            return
+
+        def phone_screen_server():
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                srv.bind(("0.0.0.0", self.phone_screen_port))
+                srv.listen(4)
+                srv.settimeout(0.8)
+                self._phone_screen_sock = srv
+                while not self._stop_event.is_set():
+                    try:
+                        conn, addr = srv.accept()
+                        self._log("[+] Telemóvel ligado para partilhar ecrã")
+                        if self.on_phone_screen is not None:
+                            self.on_phone_screen(conn, addr)
+                        else:
+                            try:
+                                conn.close()
+                            except OSError:
+                                pass
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+            except OSError:
+                self._log("[!] Não foi possível preparar a recepção do ecrã do telemóvel.")
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+
+        self._threads.append(threading.Thread(target=phone_screen_server, daemon=True))
+
     def _start_pc_media_mode(self):
         want_audio = self.content_mode in ("audio", "audio_video")
         want_video = self.content_mode in ("audio_video", "video")
@@ -1051,6 +1094,7 @@ class LinuxAudioBridgeEngine:
         if not audio_started and not video_started:
             return False
 
+        self._setup_phone_screen_server()
         if not targets:
             self._setup_pc_mic_server()
             self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC",), daemon=True))
@@ -1790,40 +1834,8 @@ class LinuxAudioBridgeEngine:
                 except OSError:
                     pass
 
-        def phone_screen_server():
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                srv.bind(("0.0.0.0", self.video_port))
-                srv.listen(4)
-                srv.settimeout(0.8)
-                self._video_sock = srv
-                while not self._stop_event.is_set():
-                    try:
-                        conn, addr = srv.accept()
-                        self._log(f"[+] Ecrã do telemóvel ligado: {addr[0]}:{addr[1]}")
-                        if self.on_phone_screen is not None:
-                            self.on_phone_screen(conn, addr)
-                        else:
-                            try:
-                                conn.close()
-                            except OSError:
-                                pass
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        break
-            except OSError as exc:
-                self._log(f"[!] Porta vídeo {self.video_port} indisponível para ecrã do telemóvel: {exc}")
-            finally:
-                try:
-                    srv.close()
-                except OSError:
-                    pass
-
         self._threads.append(threading.Thread(target=udp_mic_worker, daemon=True))
-        if self.on_phone_screen is not None:
-            self._threads.append(threading.Thread(target=phone_screen_server, daemon=True))
+        self._setup_phone_screen_server()
         self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC_MIC",), daemon=True))
         for t in self._threads:
             t.start()
@@ -1833,16 +1845,12 @@ class LinuxAudioBridgeEngine:
 def run_cli_headless():
     engine = LinuxAudioBridgeEngine()
     print("==============================================================")
-    print("  SinalLivre Linux — PC -> Telemóvel(is)")
-    print(f"  Conteúdo    : {engine.content_label()}")
-    print(f"  IP(s) do PC : {engine.all_ips_text()}")
-    if engine.content_mode in ("audio", "audio_video"):
-        print(f"  Porta Áudio : TCP {engine.port}")
-    if engine.content_mode in ("audio_video", "video"):
-        print(f"  Porta Vídeo : TCP {engine.video_port}")
-    print(f"  Descoberta  : Visível na aba Canais como '{engine.pc_name}'")
+    print("  SinalLivre — PC -> Telemóveis")
+    print(f"  A partilhar : {engine.content_label()}")
+    print(f"  Endereço    : {engine.all_ips_text()}")
+    print(f"  Nome na rede: '{engine.pc_name}'")
     print("==============================================================")
-    print("  Dica: digite 'r' + Enter para Reload de IP se mudar de rede.")
+    print("  Dica: escreva 'r' + Enter para actualizar a rede.")
     print("  Prima Ctrl+C para terminar.")
 
     if not engine.start():
@@ -1876,25 +1884,20 @@ def run_interactive_cli():
     content_cycle = ["audio", "audio_video", "video"]
     while True:
         print("\n==============================================================")
-        print("  SinalLivre Linux — Modo Interactivo")
+        print("  SinalLivre — Menu")
         print(f"  Estado      : {'ACTIVO' if engine.running else 'PARADO'}")
         if engine.mode == "serve":
-            print(f"  Modo        : PC -> Telemóvel ({engine.content_label()})")
-            ports_txt = f"Áudio {engine.port}" if engine.content_mode == "audio" else (
-                f"Vídeo {engine.video_port}" if engine.content_mode == "video"
-                else f"Áudio {engine.port} / Vídeo {engine.video_port}"
-            )
-            print(f"  IP(s) do PC : {engine.all_ips_text()} ({ports_txt})")
+            print(f"  Modo        : PC -> Telemóveis ({engine.content_label()})")
         else:
-            print("  Modo        : Telemóvel -> PC (Microfone)")
-            print(f"  IP(s) do PC : {engine.all_ips_text()} (UDP {engine.port})")
+            print("  Modo        : Telemóvel -> PC")
+        print(f"  Endereço    : {engine.all_ips_text()}")
         print(f"  Ligados     : {engine.client_count()}")
         print("--------------------------------------------------------------")
-        print("  [r] Reload IP (actualizar IP / rede)")
+        print("  [r] Actualizar rede")
         print("  [s] Ligar / Parar")
-        print("  [m] Alternar Modo (PC -> Telemóvel / Microfone)")
+        print("  [m] Alternar Modo (PC -> Telemóveis / Telemóvel -> PC)")
         if engine.mode == "serve":
-            print("  [c] Conteúdo (Só Áudio / Áudio + Vídeo / Só Vídeo)")
+            print("  [c] Conteúdo (Só Som / Som + Ecrã / Só Ecrã)")
         print("  [q] Sair")
         print("==============================================================")
         try:
@@ -2091,14 +2094,14 @@ class PhoneScreenViewerWindow:
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.status_lbl = Gtk.Label(xalign=0)
-        self.status_lbl.set_markup("<b>A aguardar partilha de ecrã do telemóvel (TCP)…</b>")
+        self.status_lbl.set_markup("<b>À espera do ecrã do telemóvel…</b>")
         top.pack_start(self.status_lbl, True, True, 0)
         root.pack_start(top, False, False, 0)
 
         hint_lbl = Gtk.Label(xalign=0)
         hint_lbl.set_line_wrap(True)
         hint_lbl.set_markup(
-            "<small>Controlo remoto: clique = Tap, arrastar = Swipe. Requer <i>Acessibilidade → SinalLivre</i> activa no telemóvel (ou ADB).</small>"
+            "<small>Clique para tocar ou arraste para deslizar. Para controlar o telemóvel, active Acessibilidade → SinalLivre.</small>"
         )
         root.pack_start(hint_lbl, False, False, 0)
 
@@ -2174,7 +2177,7 @@ class PhoneScreenViewerWindow:
         self.GLib.idle_add(self.show)
         self.GLib.idle_add(
             self.status_lbl.set_markup,
-            f"<span foreground='#16A34A'><b>● Ecrã ligado: {self.GLib.markup_escape_text(addr[0])}</b></span>",
+            "<span foreground='#16A34A'><b>● Ecrã do telemóvel ligado</b></span>",
         )
 
         def worker():
@@ -2196,13 +2199,13 @@ class PhoneScreenViewerWindow:
             def on_err(msg):
                 self.GLib.idle_add(
                     self.status_lbl.set_markup,
-                    f"<span foreground='#6B7280'><b>○ {self.GLib.markup_escape_text(msg)}</b></span>",
+                    "<span foreground='#6B7280'><b>○ Partilha interrompida</b></span>",
                 )
 
             decode_video_stream_to_jpegs(conn, self._stop_event, on_jpg, on_status=on_err)
             self.GLib.idle_add(
                 self.status_lbl.set_markup,
-                "<span foreground='#6B7280'><b>○ Partilha terminada (a aguardar ligação)</b></span>",
+                "<span foreground='#6B7280'><b>○ Partilha terminada</b></span>",
             )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2311,7 +2314,7 @@ class ClassroomTvWindow:
         self._discovery_stop = threading.Event()
         self._is_fullscreen = False
 
-        self.win = Gtk.Window(title="SinalLivre — Modo TV (Monitorização de Sala)")
+        self.win = Gtk.Window(title="SinalLivre — Ver Sala (Modo TV)")
         self.win.set_default_size(1060, 680)
         self.win.connect("delete-event", self._on_delete)
         self.win.connect("key-press-event", self._on_key_press)
@@ -2330,7 +2333,7 @@ class ClassroomTvWindow:
         lbl.set_markup("<b>Computadores na Rede</b>")
         side_hdr.pack_start(lbl, True, True, 0)
         btn_refresh = Gtk.Button(label="↻")
-        btn_refresh.set_tooltip_text("Limpar e redescobrir computadores")
+        btn_refresh.set_tooltip_text("Actualizar lista de computadores")
         btn_refresh.connect("clicked", self._clear_and_refresh)
         side_hdr.pack_start(btn_refresh, False, False, 0)
         side.pack_start(side_hdr, False, False, 0)
@@ -2356,9 +2359,9 @@ class ClassroomTvWindow:
         man_box.set_border_width(8)
         manual_frame.add(man_box)
         self.manual_ip = Gtk.Entry()
-        self.manual_ip.set_placeholder_text("IP do aluno (ex: 192.168.1.50)")
+        self.manual_ip.set_placeholder_text("Endereço do computador")
         man_box.pack_start(self.manual_ip, False, False, 0)
-        btn_add_manual = Gtk.Button(label="Abrir Ecrã por IP")
+        btn_add_manual = Gtk.Button(label="Ligar")
         btn_add_manual.connect("clicked", self._on_manual_connect)
         man_box.pack_start(btn_add_manual, False, False, 0)
         side.pack_start(manual_frame, False, False, 0)
@@ -2377,9 +2380,9 @@ class ClassroomTvWindow:
         self.active_lbl.set_markup("<b>Nenhum computador seleccionado</b>")
 
         self.audio_combo = Gtk.ComboBoxText()
-        self.audio_combo.append("mute", "🔇 Silêncio")
-        self.audio_combo.append("system", "🔊 Áudio PC (5000)")
-        self.audio_combo.append("mic", "🎤 Mic PC (5004)")
+        self.audio_combo.append("mute", "🔇 Sem som")
+        self.audio_combo.append("system", "🔊 Som do computador")
+        self.audio_combo.append("mic", "🎤 Microfone")
         self.audio_combo.set_active_id("mute")
         self.audio_combo.connect("changed", self._on_audio_changed)
 
@@ -2405,7 +2408,7 @@ class ClassroomTvWindow:
         right.pack_start(self.tv_canvas, True, True, 0)
 
         self.status_bar = Gtk.Label(xalign=0)
-        self.status_bar.set_markup("<small>À escuta de computadores na rede local (UDP 5001)… Use ◀ / ▶ ou setas do teclado para alternar.</small>")
+        self.status_bar.set_markup("<small>À procura de computadores na mesma rede… Use ◀ / ▶ ou as setas para alternar.</small>")
         right.pack_start(self.status_bar, False, False, 0)
 
     def show(self):
@@ -2462,8 +2465,8 @@ class ClassroomTvWindow:
             try:
                 sock.bind(("0.0.0.0", beacon_port))
                 sock.settimeout(0.8)
-            except OSError as exc:
-                self.GLib.idle_add(self.status_bar.set_text, f"Aviso descoberta UDP {beacon_port}: {exc}")
+            except OSError:
+                self.GLib.idle_add(self.status_bar.set_text, "Não foi possível procurar computadores na rede.")
                 return
             try:
                 while not self._discovery_stop.is_set():
@@ -2537,11 +2540,12 @@ class ClassroomTvWindow:
             row._device_key = k
             lock_txt = " 🔒" if d["pin_req"] else ""
             has_vid = "📺" if "VIDEO" in d["media_tag"] else "🔊"
+            media_desc = "Ecrã e som" if d["media_tag"] == "AUDIO_VIDEO" else ("Só ecrã" if d["media_tag"] == "VIDEO" else "Só som")
             lbl = self.Gtk.Label(xalign=0)
             lbl.set_padding(8, 6)
             lbl.set_markup(
                 f"<b>{has_vid} {self.GLib.markup_escape_text(d['name'])}{lock_txt}</b>\n"
-                f"<small>{self.GLib.markup_escape_text(d['ip'])} · {self.GLib.markup_escape_text(d['media_tag'])}</small>"
+                f"<small>{media_desc}</small>"
             )
             row.add(lbl)
             self.dev_list.add(row)
@@ -2613,7 +2617,7 @@ class ClassroomTvWindow:
         self._latest_jpg = None
         self.tv_canvas.queue_draw()
         self.active_lbl.set_markup(
-            f"<b>{self.GLib.markup_escape_text(dev['name'])}</b> <small>({self.GLib.markup_escape_text(dev['ip'])})</small>"
+            f"<b>{self.GLib.markup_escape_text(dev['name'])}</b>"
         )
         self._start_video_stream(dev)
         self._start_audio_stream(dev)
@@ -2628,9 +2632,9 @@ class ClassroomTvWindow:
             try:
                 sock.settimeout(4.0)
                 sock.connect((dev["ip"], dev["video_port"]))
-                self.GLib.idle_add(self.status_bar.set_text, f"Ligado ao ecrã de {dev['name']} ({dev['ip']}:{dev['video_port']})")
-            except OSError as exc:
-                self.GLib.idle_add(self.status_bar.set_text, f"Sem vídeo em {dev['ip']}:{dev['video_port']} ({exc})")
+                self.GLib.idle_add(self.status_bar.set_text, f"A ver o ecrã de {dev['name']}")
+            except OSError:
+                self.GLib.idle_add(self.status_bar.set_text, f"Não foi possível mostrar o ecrã de {dev['name']}")
                 sock.close()
                 return
 
@@ -2712,12 +2716,12 @@ class ClassroomTvWindow:
                     if not checked_pin:
                         checked_pin = True
                         if chunk.startswith(b"ERR:PIN"):
-                            self.GLib.idle_add(self.status_bar.set_text, "PIN inválido para o áudio deste PC.")
+                            self.GLib.idle_add(self.status_bar.set_text, "PIN incorreto.")
                             break
                     write_all_fd(stdin_fd, chunk)
-            except Exception as exc:
+            except Exception:
                 if not self._audio_stop.is_set():
-                    self.GLib.idle_add(self.status_bar.set_text, f"Áudio indisponível ({target_port}): {exc}")
+                    self.GLib.idle_add(self.status_bar.set_text, "Som indisponível neste momento.")
             finally:
                 try:
                     sock.close()
@@ -2785,9 +2789,33 @@ def run_phone_screen_standalone():
     stop_srv = threading.Event()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", default_video_port))
+    srv.bind(("0.0.0.0", default_phone_screen_port))
     srv.listen(4)
     srv.settimeout(0.8)
+
+    def beacon_loop():
+        msg = f"AUDIOBRIDGE_PC_MIC|{pc_name}|{default_port}|{default_phone_screen_port}".encode("utf-8")
+        while not stop_srv.is_set():
+            for _, local_ip, brd in get_network_interfaces():
+                for target in ("255.255.255.255", brd):
+                    if not target:
+                        continue
+                    s = None
+                    try:
+                        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                        if local_ip != "127.0.0.1":
+                            s.bind((local_ip, 0))
+                        s.sendto(msg, (target, beacon_port))
+                    except OSError:
+                        pass
+                    finally:
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+            stop_srv.wait(2.0)
 
     def accept_loop():
         while not stop_srv.is_set():
@@ -2800,6 +2828,7 @@ def run_phone_screen_standalone():
                 break
 
     viewer.win.connect("delete-event", lambda _w, _e: (stop_srv.set(), srv.close(), Gtk.main_quit(), True)[-1])
+    threading.Thread(target=beacon_loop, daemon=True).start()
     threading.Thread(target=accept_loop, daemon=True).start()
     viewer.show()
     Gtk.main()
@@ -2838,12 +2867,12 @@ def run_gtk_gui():
     win.add(vbox)
 
     header = Gtk.Label()
-    header.set_markup("<b>SinalLivre PC</b>  —  Áudio &amp; Vídeo Wi-Fi para Android")
+    header.set_markup("<b>SinalLivre PC</b>")
     header.set_xalign(0)
     vbox.pack_start(header, False, False, 0)
 
-    # Cartão de IP + Botão Reload IP
-    ip_frame = Gtk.Frame(label=" Rede Local (IP do PC) ")
+    # Cartão de endereço do computador
+    ip_frame = Gtk.Frame(label=" Endereço do computador ")
     ip_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
     ip_box.set_border_width(10)
     ip_frame.add(ip_box)
@@ -2854,8 +2883,8 @@ def run_gtk_gui():
     ip_label.set_xalign(0)
     ip_row.pack_start(ip_label, True, True, 0)
 
-    btn_copy_ip = Gtk.Button(label="Copiar IP")
-    btn_reload_ip = Gtk.Button(label="↻ Reload IP")
+    btn_copy_ip = Gtk.Button(label="Copiar")
+    btn_reload_ip = Gtk.Button(label="↻ Actualizar")
     ip_row.pack_start(btn_copy_ip, False, False, 0)
     ip_row.pack_start(btn_reload_ip, False, False, 0)
     ip_box.pack_start(ip_row, False, False, 0)
@@ -2875,70 +2904,70 @@ def run_gtk_gui():
     mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     mode_row.pack_start(Gtk.Label(label="Modo:", xalign=0), False, False, 0)
     mode_combo = Gtk.ComboBoxText()
-    mode_combo.append("serve", "PC → Telemóveis (Transmitir)")
-    mode_combo.append("mic", "Telemóvel → PC (Microfone)")
+    mode_combo.append("serve", "PC → Telemóveis")
+    mode_combo.append("mic", "Telemóvel → PC")
     mode_combo.set_active(0)
     mode_row.pack_start(mode_combo, True, True, 0)
     cfg_box.pack_start(mode_row, False, False, 0)
 
     content_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    content_row.pack_start(Gtk.Label(label="Conteúdo:", xalign=0), False, False, 0)
+    content_row.pack_start(Gtk.Label(label="Partilhar:", xalign=0), False, False, 0)
     content_combo = Gtk.ComboBoxText()
-    content_combo.append("audio", "Só Áudio")
-    content_combo.append("audio_video", "Áudio + Vídeo (Ecrã)")
-    content_combo.append("video", "Só Vídeo (Ecrã)")
+    content_combo.append("audio", "Só Som")
+    content_combo.append("audio_video", "Som + Ecrã")
+    content_combo.append("video", "Só Ecrã")
     content_combo.set_active_id(initial_content)
     content_row.pack_start(content_combo, True, True, 0)
     cfg_box.pack_start(content_row, False, False, 0)
 
     sink_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    sink_row.pack_start(Gtk.Label(label="Saída:", xalign=0), False, False, 0)
+    sink_row.pack_start(Gtk.Label(label="Som:", xalign=0), False, False, 0)
     sink_combo = Gtk.ComboBoxText()
     sink_row.pack_start(sink_combo, True, True, 0)
     btn_reload_sinks = Gtk.Button(label="↻")
-    btn_reload_sinks.set_tooltip_text("Actualizar saídas de áudio")
+    btn_reload_sinks.set_tooltip_text("Actualizar dispositivos de som")
     sink_row.pack_start(btn_reload_sinks, False, False, 0)
     cfg_box.pack_start(sink_row, False, False, 0)
 
     mic_out_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    mic_out_row.pack_start(Gtk.Label(label="Saída Mic:", xalign=0), False, False, 0)
+    mic_out_row.pack_start(Gtk.Label(label="Destino som:", xalign=0), False, False, 0)
     mic_out_combo = Gtk.ComboBoxText()
-    mic_out_combo.append("both", "Altifalantes + Microfone Virtual")
-    mic_out_combo.append("speakers", "Só Altifalantes (Baixa Latência)")
-    mic_out_combo.append("virtual_mic", "Só Microfone Virtual (Zoom/OBS)")
+    mic_out_combo.append("both", "Altifalantes + Microfone")
+    mic_out_combo.append("speakers", "Só Altifalantes")
+    mic_out_combo.append("virtual_mic", "Só Microfone (chamadas)")
     mic_out_combo.set_active_id("both")
     mic_out_row.pack_start(mic_out_combo, True, True, 0)
     cfg_box.pack_start(mic_out_row, False, False, 0)
 
     pin_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    pin_row.pack_start(Gtk.Label(label="PIN da Sala:", xalign=0), False, False, 0)
+    pin_row.pack_start(Gtk.Label(label="PIN:", xalign=0), False, False, 0)
     pin_entry = Gtk.Entry()
-    pin_entry.set_placeholder_text("Opcional (para Modo TV / Provas)")
+    pin_entry.set_placeholder_text("Opcional (para proteger a sala)")
     pin_entry.set_text(initial_pin)
     pin_row.pack_start(pin_entry, True, True, 0)
     cfg_box.pack_start(pin_row, False, False, 0)
 
     ips_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    ips_row.pack_start(Gtk.Label(label="IP(s) destino:", xalign=0), False, False, 0)
+    ips_row.pack_start(Gtk.Label(label="Destinos:", xalign=0), False, False, 0)
     target_entry = Gtk.Entry()
-    target_entry.set_placeholder_text("Vazio = automático na aba Canais")
+    target_entry.set_placeholder_text("Automático se ficar vazio")
     target_entry.set_text(initial_connect)
     ips_row.pack_start(target_entry, True, True, 0)
     cfg_box.pack_start(ips_row, False, False, 0)
 
     vbox.pack_start(cfg_frame, False, False, 0)
 
-    # Aviso visível quando partilha ecrã (privacidade em sala de aula)
+    # Aviso visível quando partilha ecrã
     privacy_lbl = Gtk.Label(xalign=0)
     privacy_lbl.set_line_wrap(True)
     privacy_lbl.set_markup(
-        "<span foreground='#B45309'><small>👁 Ecrã partilhado visível para telemóveis e supervisores (Modo TV) na rede.</small></span>"
+        "<span foreground='#B45309'><small>👁 O seu ecrã está visível para dispositivos ligados na mesma rede.</small></span>"
     )
     vbox.pack_start(privacy_lbl, False, False, 0)
 
-    # Barra rápida: Modo TV (Sala) + Ver Ecrã do Telemóvel
+    # Barra rápida: Ver Sala (Modo TV) + Ecrã do Telemóvel
     tools_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-    btn_tv_mode = Gtk.Button(label="📺 Modo TV (Monitorizar Sala)")
+    btn_tv_mode = Gtk.Button(label="📺 Ver Sala (Modo TV)")
     btn_phone_screen = Gtk.Button(label="📱 Ecrã do Telemóvel")
     tools_row.pack_start(btn_tv_mode, True, True, 0)
     tools_row.pack_start(btn_phone_screen, True, True, 0)
@@ -2971,12 +3000,10 @@ def run_gtk_gui():
             return False
         GLib.idle_add(_ui)
 
-    phone_viewer_ref = [None]
+    phone_viewer_ref = [PhoneScreenViewerWindow(on_log=append_log)]
     tv_window_ref = [None]
 
     def get_or_create_phone_viewer():
-        if phone_viewer_ref[0] is None:
-            phone_viewer_ref[0] = PhoneScreenViewerWindow(on_log=append_log)
         return phone_viewer_ref[0]
 
     def on_phone_screen_cb(conn, addr):
@@ -3001,17 +3028,9 @@ def run_gtk_gui():
     status_icon = None
 
     def refresh_ui():
-        if engine.mode == "serve" and engine.content_mode != "audio":
-            port_info = (
-                f"(Vídeo {engine.video_port})"
-                if engine.content_mode == "video"
-                else f"(Áudio {engine.port} / Vídeo {engine.video_port})"
-            )
-        else:
-            port_info = f"(Porta {engine.port})"
-        ip_label.set_markup(f"<big><b>{GLib.markup_escape_text(engine.primary_ip())}</b></big>  {port_info}")
+        ip_label.set_markup(f"<big><b>{GLib.markup_escape_text(engine.primary_ip())}</b></big>")
         all_ips_label.set_markup(
-            f"<small>Todos os IPs: {GLib.markup_escape_text(engine.all_ips_text())}</small>"
+            f"<small>Ligações: {GLib.markup_escape_text(engine.all_ips_text())}</small>"
         )
         if engine.running:
             btn_toggle.set_label("Parar")
@@ -3019,7 +3038,7 @@ def run_gtk_gui():
                 c = engine.client_count()
                 status_text = f"● Activo ({engine.content_label()}) — {c} ligado(s)"
             else:
-                status_text = "● Receptor telemóvel activo (Áudio + Ecrã)"
+                status_text = "● A receber do telemóvel"
             status_label.set_markup(f"<span foreground='#16A34A'><b>{GLib.markup_escape_text(status_text)}</b></span>")
         else:
             btn_toggle.set_label("Iniciar")
@@ -3035,13 +3054,13 @@ def run_gtk_gui():
         pin_row.set_visible(engine.mode == "serve")
         pin_row.set_sensitive(not engine.running)
         privacy_lbl.set_visible(engine.running and engine.mode == "serve" and engine.content_mode != "audio")
-        btn_phone_screen.set_sensitive(engine.mode == "mic")
+        btn_phone_screen.set_sensitive(True)
         sink_row.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode != "video")
         mode_combo.set_sensitive(True)
         target_entry.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode == "audio")
 
         if tray_status_item is not None:
-            tray_status_item.set_label(f"IP: {engine.primary_ip()} ({'Activo' if engine.running else 'Parado'})")
+            tray_status_item.set_label(f"{engine.primary_ip()} ({'Activo' if engine.running else 'Parado'})")
         if tray_toggle_item is not None:
             tray_toggle_item.set_label("Parar" if engine.running else "Iniciar")
         return False
@@ -3068,7 +3087,7 @@ def run_gtk_gui():
     def on_copy_ip(_widget=None):
         clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clip.set_text(engine.primary_ip(), -1)
-        append_log(f"[i] IP copiado: {engine.primary_ip()}")
+        append_log(f"[i] Endereço copiado: {engine.primary_ip()}")
 
     def on_mode_changed(_widget):
         new_mode = mode_combo.get_active_id() or "serve"
@@ -3130,7 +3149,7 @@ def run_gtk_gui():
 
     # Tray / AppIndicator opcional (se o ambiente gráfico suportar)
     tray_menu = Gtk.Menu()
-    tray_status_item = Gtk.MenuItem(label=f"IP: {engine.primary_ip()}")
+    tray_status_item = Gtk.MenuItem(label=f"{engine.primary_ip()}")
     tray_status_item.set_sensitive(False)
     tray_menu.append(tray_status_item)
 
@@ -3138,7 +3157,7 @@ def run_gtk_gui():
     tray_show_item.connect("activate", lambda _w: (win.show_all(), win.present()))
     tray_menu.append(tray_show_item)
 
-    tray_reload_item = Gtk.MenuItem(label="↻ Reload IP")
+    tray_reload_item = Gtk.MenuItem(label="↻ Actualizar rede")
     tray_reload_item.connect("activate", on_reload_ip)
     tray_menu.append(tray_reload_item)
 
@@ -3212,14 +3231,14 @@ def run_tk_gui():
     engine = LinuxAudioBridgeEngine(on_log=lambda m: log_q.put(m))
 
     def refresh():
-        ip_var.set(f"{engine.primary_ip()}  (Áudio {engine.port} / Vídeo {engine.video_port})")
-        all_ips_var.set(f"Todos os IPs: {engine.all_ips_text()}")
+        ip_var.set(f"{engine.primary_ip()}")
+        all_ips_var.set(f"Ligações: {engine.all_ips_text()}")
         if engine.running:
             btn_toggle.config(text="Parar")
             if engine.mode == "serve":
                 status_var.set(f"Activo ({engine.content_label()}) — {engine.client_count()} ligado(s)")
             else:
-                status_var.set("Microfone virtual activo")
+                status_var.set("A receber do telemóvel")
         else:
             btn_toggle.config(text="Iniciar")
             status_var.set(f"Erro: {engine._last_error}" if engine._last_error else "Parado")
@@ -3241,8 +3260,8 @@ def run_tk_gui():
     ip_row = ttk.Frame(frame)
     ip_row.pack(fill="x", pady=(8, 2))
     ttk.Label(ip_row, textvariable=ip_var, font=("Monospace", 10, "bold")).pack(side="left")
-    ttk.Button(ip_row, text="↻ Reload IP", command=lambda: (engine.reload_network(), refresh())).pack(side="right", padx=(4, 0))
-    ttk.Button(ip_row, text="Copiar IP", command=lambda: (root.clipboard_clear(), root.clipboard_append(engine.primary_ip()))).pack(side="right")
+    ttk.Button(ip_row, text="↻ Actualizar", command=lambda: (engine.reload_network(), refresh())).pack(side="right", padx=(4, 0))
+    ttk.Button(ip_row, text="Copiar", command=lambda: (root.clipboard_clear(), root.clipboard_append(engine.primary_ip()))).pack(side="right")
     ttk.Label(frame, textvariable=all_ips_var).pack(anchor="w", pady=(0, 8))
 
     def switch_mode():
@@ -3254,17 +3273,17 @@ def run_tk_gui():
             engine.start()
         refresh()
 
-    ttk.Radiobutton(frame, text="PC → Telemóveis (Transmitir)", variable=mode_var, value="serve", command=switch_mode).pack(anchor="w")
-    ttk.Radiobutton(frame, text="Telemóvel → PC (Microfone)", variable=mode_var, value="mic", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="PC → Telemóveis", variable=mode_var, value="serve", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="Telemóvel → PC", variable=mode_var, value="mic", command=switch_mode).pack(anchor="w")
 
-    ttk.Label(frame, text="Conteúdo (PC → Telemóveis):").pack(anchor="w", pady=(8, 2))
+    ttk.Label(frame, text="Partilhar:").pack(anchor="w", pady=(8, 2))
     content_row = ttk.Frame(frame)
     content_row.pack(fill="x")
-    ttk.Radiobutton(content_row, text="Só Áudio", variable=content_var, value="audio", command=switch_mode).pack(side="left", padx=(0, 8))
-    ttk.Radiobutton(content_row, text="Áudio + Vídeo", variable=content_var, value="audio_video", command=switch_mode).pack(side="left", padx=(0, 8))
-    ttk.Radiobutton(content_row, text="Só Vídeo", variable=content_var, value="video", command=switch_mode).pack(side="left")
+    ttk.Radiobutton(content_row, text="Só Som", variable=content_var, value="audio", command=switch_mode).pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(content_row, text="Som + Ecrã", variable=content_var, value="audio_video", command=switch_mode).pack(side="left", padx=(0, 8))
+    ttk.Radiobutton(content_row, text="Só Ecrã", variable=content_var, value="video", command=switch_mode).pack(side="left")
 
-    ttk.Label(frame, text="IP(s) destino (vazio = automático):").pack(anchor="w", pady=(8, 2))
+    ttk.Label(frame, text="Destinos (automático se vazio):").pack(anchor="w", pady=(8, 2))
     ttk.Entry(frame, textvariable=targets_var).pack(fill="x")
 
     ctrl = ttk.Frame(frame)
@@ -3310,9 +3329,8 @@ fi
 
 if [[ "$MODE" == "mic" ]]; then
     echo "=============================================================="
-    echo "  SinalLivre Linux — Microfone & Altifalantes (Telemóvel -> PC)"
-    echo "  IP(s) do PC : $(get_local_ips)"
-    echo "  Porta UDP   : $PORT"
+    echo "  SinalLivre — Telemóvel -> PC"
+    echo "  Endereço    : $(get_local_ips)"
     echo "=============================================================="
 
     # Cria um sink nulo, desactiva mute a 100%, remapeia microfone virtual e liga loopback nos altifalantes
@@ -3339,25 +3357,24 @@ if [[ "$MODE" == "mic" ]]; then
         echo "[✓] Fonte virtual criada: 'Monitor of AudioBridge_Saida_Interna'"
     fi
     if [[ -n "$LOOPBACK_MOD_ID" ]]; then
-        echo "[✓] Som também activo nos altifalantes do PC (latência reduzida)."
+        echo "[✓] Som activo nos altifalantes do computador."
     fi
-    echo "    Seleccione 'AudioBridge_Microfone' no Zoom, Discord, OBS ou Chrome."
-    echo "    No telemóvel: escolha '$PC_NAME' na aba Emitir/Canais e prima Emitir."
-    echo "    Dica: digite 'r' + Enter para Reload de IP se mudar de rede. Ctrl+C para sair."
+    echo "    No telemóvel: escolha '$PC_NAME' em Canais e inicie a partilha."
+    echo "    Dica: escreva 'r' + Enter para actualizar a rede. Ctrl+C para sair."
 
     PACAT_PROC_FLAG=""
     if [[ "$(pacat --help 2>&1 || true)" == *"--process-time-msec"* ]]; then
         PACAT_PROC_FLAG="--process-time-msec=10"
     fi
 
-    # Recebe UDP na porta 5000 com drenagem de backlog para manter latência <= 40ms
-    python3 /dev/fd/3 "$PORT" "$BEACON_PORT" "$PC_NAME" "$VIDEO_PORT" 3<<'PYEOF' | PULSE_LATENCY_MSEC=20 pacat --playback --device=AudioBridge_VirtualMic_Sink --rate=44100 --channels=2 --format=s16le --latency-msec=20 ${PACAT_PROC_FLAG:+"$PACAT_PROC_FLAG"}
+    # Recebe som do telemóvel e anuncia na rede (incluindo porta de ecrã)
+    python3 /dev/fd/3 "$PORT" "$BEACON_PORT" "$PC_NAME" "$PHONE_SCREEN_PORT" 3<<'PYEOF' | PULSE_LATENCY_MSEC=20 pacat --playback --device=AudioBridge_VirtualMic_Sink --rate=44100 --channels=2 --format=s16le --latency-msec=20 ${PACAT_PROC_FLAG:+"$PACAT_PROC_FLAG"}
 import ipaddress, os, select, shutil, socket, subprocess, sys, threading
 
 port = int(sys.argv[1])
 beacon_port = int(sys.argv[2])
 pc_name = sys.argv[3]
-video_port = int(sys.argv[4]) if len(sys.argv) > 4 else 5002
+video_port = int(sys.argv[4]) if len(sys.argv) > 4 else 5003
 stop = threading.Event()
 beacon_wake = threading.Event()
 
@@ -3488,17 +3505,15 @@ if [[ -z "$MONITOR_SOURCE" ]]; then
 fi
 
 echo "=============================================================="
-echo "  SinalLivre Linux — PC -> Telemóvel(is) (parec nativo)"
-echo "  Fonte       : $MONITOR_SOURCE"
-echo "  IP(s) do PC : $(get_local_ips)"
-echo "  Porta TCP   : $PORT"
+echo "  SinalLivre — PC -> Telemóveis"
+echo "  Endereço    : $(get_local_ips)"
 if [[ -n "$CONNECT_IPS" ]]; then
     echo "  Destinos    : $CONNECT_IPS"
 else
-    echo "  Descoberta  : Visível na aba Canais como '$PC_NAME'"
+    echo "  Nome na rede: '$PC_NAME'"
 fi
 echo "=============================================================="
-echo "  Dica: digite 'r' + Enter para Reload de IP se mudar de rede."
+echo "  Dica: escreva 'r' + Enter para actualizar a rede."
 echo "  Prima Ctrl+C para terminar."
 
 PAREC_PROC_FLAG=""

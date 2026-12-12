@@ -259,18 +259,10 @@ fun CinemaVideoPlayer(
                     modifier = Modifier.size(38.dp)
                 )
                 Text(
-                    text = "A receber vídeo do PC...",
+                    text = "A ligar ao ecrã...",
                     style = MaterialTheme.typography.titleSmall,
                     color = Color.White.copy(alpha = 0.9f)
                 )
-                if (pcIp.isNotBlank()) {
-                    Text(
-                        text = pcIp,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = JetBrainsMono,
-                        color = Color.White.copy(alpha = 0.58f)
-                    )
-                }
             }
         }
 
@@ -377,22 +369,12 @@ fun CinemaVideoPlayer(
                                 }
 
                                 Text(
-                                    text = if (pcIp.isNotBlank()) "PC $pcIp" else "Ecrã do PC",
+                                    text = "Ecrã do computador",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color.White,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            if (videoWidth > 0 && videoHeight > 0) {
-                                Text(
-                                    text = "${videoWidth}×${videoHeight}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = JetBrainsMono,
-                                    color = Color.White.copy(alpha = 0.68f),
-                                    modifier = Modifier.padding(start = 2.dp)
                                 )
                             }
                         }
@@ -516,9 +498,9 @@ fun CinemaVideoPlayer(
                             )
                             Text(
                                 text = if (hasAudio) {
-                                    "Vídeo e áudio em directo"
+                                    "Som e imagem"
                                 } else {
-                                    "Transmissão só de vídeo"
+                                    "Só imagem"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color.White.copy(alpha = 0.86f),
@@ -621,15 +603,8 @@ fun PcVideoMiniCard(
                     .padding(10.dp)
             ) {
                 Text(
-                    text = if (videoWidth > 0 && videoHeight > 0) {
-                        "${videoWidth}×${videoHeight}"
-                    } else if (pcIp.isNotBlank()) {
-                        pcIp
-                    } else {
-                        "Vídeo"
-                    },
+                    text = "Ecrã do computador",
                     style = MaterialTheme.typography.labelSmall,
-                    fontFamily = JetBrainsMono,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )

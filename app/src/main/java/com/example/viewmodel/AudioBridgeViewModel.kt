@@ -121,7 +121,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
     )
     val channelName: StateFlow<String> = _channelName.asStateFlow()
 
-    private var senderVideoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT
+    private var senderVideoPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
 
     // Fonte de Áudio, Modo de Mídia e Controlo Remoto do Emissor
     val audioSourceType: StateFlow<AudioSourceType> = AudioSenderService.audioSourceType
@@ -264,7 +264,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.RECEIVER)
             }
             ChannelSource.PC_MIC -> {
-                senderVideoPort = channel.videoPort
+                senderVideoPort = channel.phoneScreenPort
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
                 setAudioSourceType(AudioSourceType.MICROPHONE)
@@ -272,7 +272,7 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.SENDER)
             }
             ChannelSource.PHONE -> {
-                senderVideoPort = AudioConstants.DEFAULT_VIDEO_PORT
+                senderVideoPort = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
                 recordRecentConnection(channel.ip, channel.name, RecentConnectionType.PHONE_TARGET, channel.port)

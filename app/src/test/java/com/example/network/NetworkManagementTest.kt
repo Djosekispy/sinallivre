@@ -78,12 +78,13 @@ class NetworkManagementTest {
         assertEquals(5002, avChannel?.videoPort)
 
         val videoOnlyChannel = NsdDiscoveryManager.parseBeaconMessage(
-            message = "AUDIOBRIDGE_PC|Win-PC|5000|VIDEO|5010|5004|1",
+            message = "AUDIOBRIDGE_PC|Win-PC|5000|VIDEO|5010|5004|1|5003",
             senderIp = "192.168.1.41"
         )
         assertNotNull(videoOnlyChannel)
         assertEquals(PcMediaMode.VIDEO, videoOnlyChannel?.mediaMode)
         assertEquals(5010, videoOnlyChannel?.videoPort)
+        assertEquals(5003, videoOnlyChannel?.phoneScreenPort)
 
         val micWithVideoChannel = NsdDiscoveryManager.parseBeaconMessage(
             message = "AUDIOBRIDGE_PC_MIC|Sala-PC|5000|5002",

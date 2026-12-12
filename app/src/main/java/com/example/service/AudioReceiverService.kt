@@ -236,10 +236,10 @@ class AudioReceiverService : Service() {
     private fun buildStatusText(isPcMode: Boolean, muted: Boolean): String {
         return when {
             muted && _activePcMediaMode.value != PcMediaMode.VIDEO -> "Som silenciado"
-            isPcMode && _activePcMediaMode.value == PcMediaMode.VIDEO -> "A receber vídeo do computador"
-            isPcMode && _activePcMediaMode.value == PcMediaMode.AUDIO_VIDEO -> "A receber vídeo e áudio do PC"
+            isPcMode && _activePcMediaMode.value == PcMediaMode.VIDEO -> "A ver o computador"
+            isPcMode && _activePcMediaMode.value == PcMediaMode.AUDIO_VIDEO -> "A receber som e ecrã do computador"
             isPcMode -> "Ligado ao computador"
-            else -> "Receptor activo"
+            else -> "Pronto a receber"
         }
     }
 
@@ -400,7 +400,7 @@ class AudioReceiverService : Service() {
 
             if (track.state != AudioTrack.STATE_INITIALIZED) {
                 track.release()
-                _errorMessage.value = "Hardware de áudio indisponível para reprodução."
+                _errorMessage.value = "Altifalante indisponível neste dispositivo."
                 return null
             }
 
@@ -410,7 +410,7 @@ class AudioReceiverService : Service() {
             track
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao criar AudioTrack", e)
-            _errorMessage.value = "Erro ao iniciar saída de áudio: ${e.localizedMessage}"
+            _errorMessage.value = "Altifalante indisponível neste dispositivo."
             null
         }
     }
@@ -493,9 +493,9 @@ class AudioReceiverService : Service() {
                     videoEnded.complete(Unit)
                     if (mediaMode == PcMediaMode.VIDEO && _isReceiving.value) {
                         _errorMessage.value = when (err) {
-                            is ConnectException -> "Porta de vídeo $videoPort fechada em $pcIp. Active Vídeo no PC."
-                            is SocketTimeoutException -> "Sem resposta de vídeo de $pcIp:$videoPort."
-                            else -> "Falha ao ligar ao vídeo do PC (${err.localizedMessage ?: "erro de rede"})."
+                            is ConnectException -> "Não foi possível abrir o vídeo. Confirme que o SinalLivre está a partilhar no computador."
+                            is SocketTimeoutException -> "O computador demorou a responder."
+                            else -> "Não foi possível ligar ao vídeo do computador."
                         }
                     }
                 },
@@ -509,7 +509,7 @@ class AudioReceiverService : Service() {
                 if (ok) {
                     videoEnded.await()
                     if (_isReceiving.value && _errorMessage.value == null) {
-                        _errorMessage.value = "O computador encerrou a transmissão de vídeo."
+                        _errorMessage.value = "O computador terminou a partilha."
                     }
                 }
                 _isConnecting.value = false
@@ -547,7 +547,7 @@ class AudioReceiverService : Service() {
                 }
 
                 if (_isReceiving.value && _errorMessage.value == null) {
-                    _errorMessage.value = "O computador encerrou a transmissão."
+                    _errorMessage.value = "O computador terminou a partilha."
                 }
             } catch (e: ConnectException) {
                 if (_isReceiving.value) {
@@ -557,11 +557,11 @@ class AudioReceiverService : Service() {
                         updateNotification()
                         videoEnded.await()
                         if (_isReceiving.value && _errorMessage.value == null) {
-                            _errorMessage.value = "O computador encerrou a transmissão."
+                            _errorMessage.value = "O computador terminou a partilha."
                         }
                     } else {
                         Log.e(TAG, "Ligação recusada pelo PC ($pcIp:$port)", e)
-                        audioErrorToReport = "Porta $port fechada em $pcIp. Inicie o SinalLivre no PC."
+                        audioErrorToReport = "Computador não encontrado. Confirme que o SinalLivre está aberto no computador."
                     }
                 }
             } catch (e: SocketTimeoutException) {
@@ -573,23 +573,23 @@ class AudioReceiverService : Service() {
                         videoEnded.await()
                     } else {
                         Log.e(TAG, "Timeout ao ligar ao PC ($pcIp:$port)", e)
-                        audioErrorToReport = "Sem resposta de $pcIp:$port. Verifique a firewall do PC ou o IP."
+                        audioErrorToReport = "O computador demorou a responder. Confirme que estão no mesmo Wi-Fi."
                     }
                 }
             } catch (e: NoRouteToHostException) {
                 if (_isReceiving.value) {
                     Log.e(TAG, "Sem rota para o PC ($pcIp:$port)", e)
-                    audioErrorToReport = "$pcIp inacessível. Confirme se estão na mesma rede Wi-Fi."
+                    audioErrorToReport = "Computador inacessível. Confirme que estão no mesmo Wi-Fi."
                 }
             } catch (e: UnknownHostException) {
                 if (_isReceiving.value) {
                     Log.e(TAG, "Host desconhecido ($pcIp)", e)
-                    audioErrorToReport = "Endereço IP inválido ou inacessível: $pcIp."
+                    audioErrorToReport = "Endereço do computador inválido."
                 }
             } catch (e: Exception) {
                 if (_isReceiving.value) {
                     Log.e(TAG, "Erro ao ligar ao PC ($pcIp:$port)", e)
-                    audioErrorToReport = "Não foi possível ligar a $pcIp:$port (${e.localizedMessage ?: "erro de rede"})."
+                    audioErrorToReport = "Não foi possível ligar ao computador."
                 }
             } finally {
                 if (audioErrorToReport != null && _errorMessage.value == null) {
@@ -630,7 +630,7 @@ class AudioReceiverService : Service() {
             datagramSocket = socket
         } catch (e: Exception) {
             Log.e(TAG, "Erro ao abrir porta UDP $port", e)
-            _errorMessage.value = "Erro ao abrir porta $port: ${e.localizedMessage}"
+            _errorMessage.value = "Não foi possível iniciar a recepção na rede."
             stopReceiver()
             stopSelf()
             return

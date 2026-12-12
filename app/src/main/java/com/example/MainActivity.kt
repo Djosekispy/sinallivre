@@ -110,7 +110,7 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(
                 this,
-                "Permissão de captura de ecrã recusada.",
+                "Precisa de autorizar a partilha de ecrã.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity() {
         } else {
             Toast.makeText(
                 this,
-                "Permissão de gravação de áudio é necessária.",
+                "Precisa de permitir o acesso ao microfone.",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -197,7 +197,7 @@ class MainActivity : ComponentActivity() {
         try {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         } catch (_: Exception) {
-            Toast.makeText(this, "Abra Definições > Acessibilidade no dispositivo.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Abra Definições > Acessibilidade e active o SinalLivre.", Toast.LENGTH_LONG).show()
         }
     }
 

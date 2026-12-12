@@ -143,6 +143,10 @@ class AudioSenderService : Service() {
             },
             onStreamError = { msg ->
                 _errorMessage.value = msg
+                if (_phoneMediaMode.value == PhoneMediaMode.VIDEO) {
+                    stopTransmission()
+                    stopSelf()
+                }
             }
         )
         screenCaptureStreamer = streamer
@@ -190,7 +194,7 @@ class AudioSenderService : Service() {
             val remoteEnabled = intent.getBooleanExtra(AudioConstants.EXTRA_REMOTE_CONTROL_ENABLED, false)
 
             if (targetIp.isBlank()) {
-                _errorMessage.value = "Endereço IP inválido."
+                _errorMessage.value = "Escolha um computador ou endereço de destino."
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -335,7 +339,7 @@ class AudioSenderService : Service() {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (!hasPermission) {
-            _errorMessage.value = "Permissão RECORD_AUDIO não concedida."
+            _errorMessage.value = "Precisa de permitir o acesso ao microfone."
             return Pair(null, false)
         }
 
@@ -410,7 +414,7 @@ class AudioSenderService : Service() {
             try {
                 val targetIps = NetworkUtils.parseIpList(targetIp)
                 if (targetIps.isEmpty()) {
-                    _errorMessage.value = "Endereço IP inválido."
+                    _errorMessage.value = "Escolha um computador ou endereço de destino."
                     stopSelf()
                     return@launch
                 }
@@ -418,14 +422,14 @@ class AudioSenderService : Service() {
                 val needsProjection = mediaMode != PhoneMediaMode.AUDIO || sourceType == AudioSourceType.SYSTEM_AUDIO
                 val projection: MediaProjection? = if (needsProjection) {
                     if (resultData == null || resultCode != -1) {
-                        _errorMessage.value = "Permissão de captura de ecrã/áudio necessária."
+                        _errorMessage.value = "Precisa de autorizar a partilha de ecrã ou áudio."
                         stopSelf()
                         return@launch
                     }
                     val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                     val obtained = projectionManager.getMediaProjection(resultCode, resultData)
                     if (obtained == null) {
-                        _errorMessage.value = "Falha ao obter MediaProjection."
+                        _errorMessage.value = "Não foi possível iniciar a captura do dispositivo."
                         stopSelf()
                         return@launch
                     }
@@ -447,7 +451,12 @@ class AudioSenderService : Service() {
 
                 if (mediaMode != PhoneMediaMode.AUDIO && projection != null) {
                     val primaryVideoIp = targetIps.firstOrNull { !it.endsWith(".255") && it != "255.255.255.255" }
-                        ?: targetIps.first()
+                    if (primaryVideoIp == null) {
+                        _errorMessage.value = "Escolha um computador para partilhar o ecrã."
+                        cleanupResources()
+                        stopSelf()
+                        return@launch
+                    }
                     screenCaptureStreamer?.start(
                         mediaProjection = projection,
                         targetIp = primaryVideoIp,
@@ -493,7 +502,7 @@ class AudioSenderService : Service() {
                 }
 
                 if (record == null) {
-                    _errorMessage.value = "Erro ao inicializar captura de áudio."
+                    _errorMessage.value = "Não foi possível iniciar o som."
                     stopSelf()
                     return@launch
                 }
@@ -501,7 +510,7 @@ class AudioSenderService : Service() {
                 audioRecord = record
 
                 if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    _errorMessage.value = "Erro ao inicializar AudioRecord."
+                    _errorMessage.value = "Não foi possível iniciar o som."
                     stopSelf()
                     return@launch
                 }
@@ -559,7 +568,7 @@ class AudioSenderService : Service() {
                             )
                         } else if (readResult < 0) {
                             Log.e(TAG, "Erro na leitura do AudioRecord (Mono): $readResult")
-                            _errorMessage.value = "Falha na captura do microfone (código $readResult)."
+                            _errorMessage.value = "Não foi possível captar o microfone."
                             break
                         }
                     } else {
@@ -568,7 +577,7 @@ class AudioSenderService : Service() {
                             bytesRead = AudioPcmUtils.alignPcmBufferLength(readResult)
                         } else if (readResult < 0) {
                             Log.e(TAG, "Erro na leitura do AudioRecord (Estéreo): $readResult")
-                            _errorMessage.value = "Falha na captura de áudio (código $readResult)."
+                            _errorMessage.value = "Não foi possível captar o som do telemóvel."
                             break
                         }
                     }
@@ -615,7 +624,7 @@ class AudioSenderService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "Erro na transmissão de áudio", e)
                 if (_isTransmitting.value) {
-                    _errorMessage.value = "Erro na transmissão: ${e.localizedMessage}"
+                    _errorMessage.value = "A ligação caiu durante a partilha."
                 }
             } finally {
                 cleanupResources()

@@ -88,7 +88,7 @@ class ScreenCaptureStreamer(
     fun start(
         mediaProjection: MediaProjection,
         targetIp: String,
-        videoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT
+        videoPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT
     ) {
         stop()
         active.set(true)
@@ -96,13 +96,12 @@ class ScreenCaptureStreamer(
 
         streamJob = scope.launch {
             try {
-                val socket = NetworkUtils.createBoundTcpSocket(context, targetIp).apply {
+                val socket = connectTcpWithFallback(targetIp, videoPort).apply {
                     tcpNoDelay = true
                     sendBufferSize = 512 * 1024
                     soTimeout = 1500
                 }
                 tcpSocket = socket
-                socket.connect(InetSocketAddress(targetIp, videoPort), 3500)
 
                 val bufferedIn = BufferedInputStream(socket.getInputStream())
                 val codec = negotiateCapabilities(bufferedIn)
@@ -132,10 +131,32 @@ class ScreenCaptureStreamer(
             } catch (e: Exception) {
                 if (active.get()) {
                     Log.e(TAG, "Erro no streaming de ecrã: ${e.message}", e)
-                    onStreamError("Falha na partilha de ecrã para $targetIp:$videoPort (${e.localizedMessage ?: "ligação recusada"})")
+                    onStreamError("Não foi possível partilhar o ecrã. Confirme que o SinalLivre está aberto no computador e no mesmo Wi-Fi.")
                 }
             } finally {
                 stopResourcesOnly()
+            }
+        }
+    }
+
+    private fun connectTcpWithFallback(targetIp: String, port: Int): Socket {
+        val boundSocket = NetworkUtils.createBoundTcpSocket(context, targetIp)
+        return try {
+            boundSocket.connect(InetSocketAddress(targetIp, port), 3500)
+            boundSocket
+        } catch (firstErr: Exception) {
+            try {
+                boundSocket.close()
+            } catch (_: Exception) {}
+            val fallback = Socket()
+            try {
+                fallback.connect(InetSocketAddress(targetIp, port), 3500)
+                fallback
+            } catch (_: Exception) {
+                try {
+                    fallback.close()
+                } catch (_: Exception) {}
+                throw firstErr
             }
         }
     }
@@ -319,7 +340,7 @@ class ScreenCaptureStreamer(
         val baos = ByteArrayOutputStream(64 * 1024)
         var lastCaptureAtMs = 0L
         var reusableBitmap: Bitmap? = null
-        var trimmedBitmap: Bitmap? = null
+        var tightPixelBuffer: ByteArray? = null
 
         reader.setOnImageAvailableListener({ r ->
             val image = try {
@@ -339,25 +360,34 @@ class ScreenCaptureStreamer(
                 val pixelStride = plane.pixelStride
                 val rowStride = plane.rowStride
                 if (pixelStride <= 0) return@setOnImageAvailableListener
-                val rowWidth = width + (rowStride - pixelStride * width) / pixelStride
 
-                val bmp = reusableBitmap?.takeIf { it.width == rowWidth && it.height == height }
-                    ?: Bitmap.createBitmap(rowWidth, height, Bitmap.Config.ARGB_8888).also {
+                val bmp = reusableBitmap?.takeIf { it.width == width && it.height == height }
+                    ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
                         reusableBitmap?.recycle()
                         reusableBitmap = it
                     }
-                buffer.rewind()
-                bmp.copyPixelsFromBuffer(buffer)
 
-                val outBmp = if (rowWidth != width) {
-                    trimmedBitmap?.recycle()
-                    Bitmap.createBitmap(bmp, 0, 0, width, height).also { trimmedBitmap = it }
+                val tightRowBytes = width * pixelStride
+                val tightTotalBytes = tightRowBytes * height
+                buffer.rewind()
+
+                if (rowStride == tightRowBytes && buffer.remaining() >= tightTotalBytes) {
+                    bmp.copyPixelsFromBuffer(buffer)
                 } else {
-                    bmp
+                    val pixels = tightPixelBuffer?.takeIf { it.size == tightTotalBytes }
+                        ?: ByteArray(tightTotalBytes).also { tightPixelBuffer = it }
+                    val limit = buffer.limit()
+                    for (row in 0 until height) {
+                        val rowStart = row * rowStride
+                        if (rowStart + tightRowBytes > limit) break
+                        buffer.position(rowStart)
+                        buffer.get(pixels, row * tightRowBytes, tightRowBytes)
+                    }
+                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
                 }
 
                 baos.reset()
-                outBmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+                bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
                 val jpegBytes = baos.toByteArray()
                 if (jpegBytes.isNotEmpty()) {
                     sendFrame(AudioConstants.VIDEO_MAGIC_JPEG, jpegBytes)
@@ -389,7 +419,7 @@ class ScreenCaptureStreamer(
         }
 
         reusableBitmap?.recycle()
-        trimmedBitmap?.recycle()
+        tightPixelBuffer = null
         releaseJpegResources()
     }
 

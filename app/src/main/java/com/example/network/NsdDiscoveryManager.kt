@@ -37,6 +37,7 @@ data class DiscoveredChannel(
     val source: ChannelSource = ChannelSource.PHONE,
     val mediaMode: PcMediaMode = PcMediaMode.AUDIO,
     val videoPort: Int = AudioConstants.DEFAULT_VIDEO_PORT,
+    val phoneScreenPort: Int = AudioConstants.DEFAULT_PHONE_SCREEN_PORT,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -94,27 +95,34 @@ class NsdDiscoveryManager(context: Context) {
                         "VIDEO" -> PcMediaMode.VIDEO
                         else -> PcMediaMode.AUDIO
                     }
-                    val videoPort = parts.getOrNull(3)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_VIDEO_PORT
+                    val videoPort = parts.getOrNull(3)?.trim()?.toIntOrNull()?.takeIf { it in 1024..65535 }
+                        ?: AudioConstants.DEFAULT_VIDEO_PORT
+                    val phoneScreenPort = parts.getOrNull(6)?.trim()?.toIntOrNull()?.takeIf { it in 1024..65535 }
+                        ?: AudioConstants.DEFAULT_PHONE_SCREEN_PORT
                     DiscoveredChannel(
                         name = pcName,
                         ip = cleanIp,
                         port = port,
                         source = ChannelSource.PC,
                         mediaMode = mediaMode,
-                        videoPort = videoPort
+                        videoPort = videoPort,
+                        phoneScreenPort = phoneScreenPort
                     )
                 }
                 msg.startsWith(BEACON_PREFIX_PC_MIC) -> {
                     val parts = msg.removePrefix(BEACON_PREFIX_PC_MIC).split("|")
                     val pcName = parts.getOrNull(0)?.trim()?.ifBlank { "Computador" } ?: "Computador"
-                    val port = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_PORT
-                    val videoPort = parts.getOrNull(2)?.trim()?.toIntOrNull() ?: AudioConstants.DEFAULT_VIDEO_PORT
+                    val port = parts.getOrNull(1)?.trim()?.toIntOrNull()?.takeIf { it in 1024..65535 }
+                        ?: AudioConstants.DEFAULT_PORT
+                    val videoPort = parts.getOrNull(2)?.trim()?.toIntOrNull()?.takeIf { it in 1024..65535 }
+                        ?: AudioConstants.DEFAULT_PHONE_SCREEN_PORT
                     DiscoveredChannel(
                         name = pcName,
                         ip = cleanIp,
                         port = port,
                         source = ChannelSource.PC_MIC,
-                        videoPort = videoPort
+                        videoPort = videoPort,
+                        phoneScreenPort = videoPort
                     )
                 }
                 else -> null

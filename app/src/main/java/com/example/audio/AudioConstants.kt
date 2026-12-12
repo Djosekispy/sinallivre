@@ -20,6 +20,7 @@ object AudioConstants {
 
     const val DEFAULT_PORT = 5000
     const val DEFAULT_VIDEO_PORT = 5002
+    const val DEFAULT_PHONE_SCREEN_PORT = 5003
     const val DEFAULT_PC_MIC_PORT = 5004
     const val DISCOVERY_BEACON_PORT = 5001
 

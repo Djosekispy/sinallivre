@@ -231,7 +231,7 @@ fun IpAddressField(
                             IconButton(
                                 onClick = {
                                     onBroadcastClick()
-                                    Toast.makeText(context, "Modo Broadcast (todos na rede)", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Partilha para toda a rede Wi-Fi", Toast.LENGTH_SHORT).show()
                                 },
                                 enabled = enabled,
                                 modifier = Modifier
@@ -253,7 +253,7 @@ fun IpAddressField(
                                 if (clipData != null && clipData.itemCount > 0) {
                                     val pasted = clipData.getItemAt(0).text.toString().trim()
                                     onIpChange(pasted)
-                                    Toast.makeText(context, "IP colado", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Colado", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             enabled = enabled,
@@ -261,7 +261,7 @@ fun IpAddressField(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.ContentPaste,
-                                contentDescription = "Colar IP",
+                                contentDescription = "Colar endereço",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -286,7 +286,7 @@ fun IpAddressField(
 
         if (hasError) {
             Text(
-                text = "IP inválido",
+                text = "Endereço inválido",
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(start = 14.dp, top = 6.dp)

@@ -16,6 +16,7 @@ param(
     [string]$Connect = "",
     [int]$Port = 5000,
     [int]$VideoPort = 5002,
+    [int]$PhoneScreenPort = 5003,
     [int]$MicPort = 5004,
     [ValidateSet("audio", "audio_video", "video")]
     [string]$Content = "audio",
@@ -466,6 +467,7 @@ namespace AudioBridgeWin
         public string ConnectTargets = ""; // IPs separados por virgula (Push) ou vazio (Servidor)
         public int Port = 5000;
         public int VideoPort = 5002;
+        public int PhoneScreenPort = 5003;
         public int MicPort = 5004;
         public string PcName = Environment.MachineName;
         public string RoomPin = "";
@@ -574,19 +576,24 @@ namespace AudioBridgeWin
                         StartWorker(delegate() { VideoCaptureLoop(_videoManager); }, ApartmentState.MTA);
                     }
 
+                    if (PhoneScreenConnected != null)
+                    {
+                        StartWorker(delegate() { RunPhoneScreenServer(PhoneScreenPort); }, ApartmentState.MTA);
+                    }
+
                     if (pushTargets.Count == 0)
                     {
                         StartWorker(delegate() { RunPcMicTcpServer(MicPort, _pcMicManager); }, ApartmentState.MTA);
                         string pinFlag = string.IsNullOrWhiteSpace(RoomPin) ? "0" : "1";
-                        string beacon = "AUDIOBRIDGE_PC|" + PcName + "|" + Port + "|" + GetBeaconMediaTag() + "|" + VideoPort + "|" + MicPort + "|" + pinFlag;
+                        string beacon = "AUDIOBRIDGE_PC|" + PcName + "|" + Port + "|" + GetBeaconMediaTag() + "|" + VideoPort + "|" + MicPort + "|" + pinFlag + "|" + PhoneScreenPort;
                         StartWorker(delegate() { RunBeaconLoop(beacon); }, ApartmentState.MTA);
                     }
                 }
                 else
                 {
                     StartWorker(delegate() { RunPhoneMicReceiver(Port, OutputDeviceId); }, ApartmentState.MTA);
-                    StartWorker(delegate() { RunPhoneScreenServer(VideoPort); }, ApartmentState.MTA);
-                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + VideoPort); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunPhoneScreenServer(PhoneScreenPort); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + PhoneScreenPort); }, ApartmentState.MTA);
                 }
             }
             NotifyState();
@@ -1185,13 +1192,13 @@ namespace AudioBridgeWin
             }
         }
 
-        private void RunPhoneScreenServer(int videoPort)
+        private void RunPhoneScreenServer(int phoneScreenPort)
         {
             try
             {
-                _phoneScreenListener = new TcpListener(IPAddress.Any, videoPort);
+                _phoneScreenListener = new TcpListener(IPAddress.Any, phoneScreenPort);
                 _phoneScreenListener.Start();
-                Console.WriteLine("[OK] Receptor de ecra do telemovel activo na porta " + videoPort);
+                Console.WriteLine("[OK] Pronto para receber o ecra do telemovel");
                 while (_running)
                 {
                     if (!_phoneScreenListener.Pending())
@@ -1213,9 +1220,9 @@ namespace AudioBridgeWin
                     }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                if (_running) Console.WriteLine("[!] Erro TCP receptor ecra: " + ex.Message);
+                if (_running) Console.WriteLine("[!] Nao foi possivel receber o ecra do telemovel.");
             }
         }
 
@@ -1870,7 +1877,7 @@ namespace AudioBridgeWin
                 Dock = DockStyle.Top,
                 Height = 24,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Text = "  A aguardar partilha de ecra do telemovel...",
+                Text = "  A espera do ecra do telemovel...",
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
             };
 
@@ -1879,7 +1886,7 @@ namespace AudioBridgeWin
                 Dock = DockStyle.Top,
                 Height = 32,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Text = "  Controlo remoto: clique = Tap, arrastar = Swipe. Requer Acessibilidade -> SinalLivre (ou ADB).",
+                Text = "  Clique para tocar ou arraste para deslizar. Para controlar, active Acessibilidade no telemovel.",
                 ForeColor = Color.DimGray,
                 Font = new Font("Segoe UI", 8f)
             };
@@ -1961,7 +1968,7 @@ namespace AudioBridgeWin
 
             BeginInvoke((Action)delegate
             {
-                _statusLbl.Text = "  Ecra ligado: " + remoteIp;
+                _statusLbl.Text = "  Ecra do telemovel ligado";
                 _statusLbl.ForeColor = Color.DarkGreen;
                 Show();
                 BringToFront();
@@ -1999,13 +2006,13 @@ namespace AudioBridgeWin
                     {
                         if (IsHandleCreated && !IsDisposed)
                         {
-                            BeginInvoke((Action)delegate { _statusLbl.Text = "  " + msg; _statusLbl.ForeColor = Color.DimGray; });
+                            BeginInvoke((Action)delegate { _statusLbl.Text = "  Partilha interrompida"; _statusLbl.ForeColor = Color.DimGray; });
                         }
                     }
                 );
                 if (IsHandleCreated && !IsDisposed)
                 {
-                    BeginInvoke((Action)delegate { _statusLbl.Text = "  Partilha terminada (a aguardar)"; _statusLbl.ForeColor = Color.DimGray; });
+                    BeginInvoke((Action)delegate { _statusLbl.Text = "  Partilha terminada"; _statusLbl.ForeColor = Color.DimGray; });
                 }
             });
             t.IsBackground = true;
@@ -2103,9 +2110,9 @@ namespace AudioBridgeWin
         public string Key { get { return Ip + ":" + VideoPort; } }
         public override string ToString()
         {
-            string tag = MediaTag.Contains("VIDEO") ? "[TV]" : "[Audio]";
+            string tag = MediaTag.Contains("VIDEO") ? "[Ecra]" : "[Som]";
             string lk = PinRequired ? " [PIN]" : "";
-            return tag + " " + Name + lk + " (" + Ip + ")";
+            return tag + " " + Name + lk;
         }
     }
 
@@ -2165,7 +2172,7 @@ namespace AudioBridgeWin
 
             var manPanel = new Panel { Dock = DockStyle.Bottom, Height = 64, Padding = new Padding(0, 6, 0, 0) };
             _manualIpBox = new TextBox { Dock = DockStyle.Top };
-            var btnManual = new Button { Dock = DockStyle.Bottom, Height = 26, Text = "Abrir IP Manual (porta 5002)" };
+            var btnManual = new Button { Dock = DockStyle.Bottom, Height = 26, Text = "Ligar manualmente" };
             btnManual.Click += delegate
             {
                 string ip = _manualIpBox.Text.Trim();
@@ -2190,9 +2197,9 @@ namespace AudioBridgeWin
             var topBar = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, Padding = new Padding(6) };
             var btnPrev = new Button { Text = "< Anterior", Width = 86, Height = 28 };
             var btnNext = new Button { Text = "Seguinte >", Width = 86, Height = 28 };
-            _activeLbl = new Label { AutoSize = false, Width = 240, Height = 28, TextAlign = ContentAlignment.MiddleLeft, Text = "Nenhum PC seleccionado", Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+            _activeLbl = new Label { AutoSize = false, Width = 240, Height = 28, TextAlign = ContentAlignment.MiddleLeft, Text = "Nenhum computador seleccionado", Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
             _audioCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 155 };
-            _audioCombo.Items.AddRange(new object[] { "Silencio", "Audio PC (5000)", "Mic PC (5004)" });
+            _audioCombo.Items.AddRange(new object[] { "Sem som", "Som do computador", "Microfone" });
             _audioCombo.SelectedIndex = 0;
             _audioCombo.SelectedIndexChanged += delegate
             {
@@ -2207,7 +2214,7 @@ namespace AudioBridgeWin
             btnFs.Click += delegate { ToggleFullscreen(); };
             topBar.Controls.AddRange(new Control[] { btnPrev, btnNext, _activeLbl, _audioCombo, btnSnap, btnFs });
 
-            _statusLbl = new Label { Dock = DockStyle.Bottom, Height = 24, TextAlign = ContentAlignment.MiddleLeft, Text = "  A escuta de computadores na rede (UDP 5001)..." };
+            _statusLbl = new Label { Dock = DockStyle.Bottom, Height = 24, TextAlign = ContentAlignment.MiddleLeft, Text = "  A procura de computadores na mesma rede..." };
             _canvas = new BufferedCanvasPanel { Dock = DockStyle.Fill };
             _canvas.Paint += OnPaintCanvas;
 
@@ -2383,7 +2390,7 @@ namespace AudioBridgeWin
             if (_currentBmp != null) { _currentBmp.Dispose(); _currentBmp = null; }
             _latestJpg = null;
             _canvas.Invalidate();
-            _activeLbl.Text = dev.Name + " (" + dev.Ip + ")";
+            _activeLbl.Text = dev.Name;
             StartVideoStream(dev);
             StartAudioStream(dev);
         }
@@ -2436,10 +2443,10 @@ namespace AudioBridgeWin
                         }
                     );
                 }
-                catch (Exception ex)
+                catch
                 {
                     if (_videoActive && IsHandleCreated && !IsDisposed)
-                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Sem video em " + dev.Ip + ":" + dev.VideoPort + " (" + ex.Message + ")"; });
+                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Nao foi possivel mostrar o ecra de " + dev.Name; });
                 }
                 finally { try { client.Close(); } catch { } }
             });
@@ -2484,7 +2491,7 @@ namespace AudioBridgeWin
                             checkedPin = true;
                             if (n >= 7 && Encoding.ASCII.GetString(buf, 0, 7) == "ERR:PIN")
                             {
-                                if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)delegate { _statusLbl.Text = "  PIN invalido para o audio deste PC."; });
+                                if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)delegate { _statusLbl.Text = "  PIN incorreto."; });
                                 break;
                             }
                         }
@@ -2492,10 +2499,10 @@ namespace AudioBridgeWin
                         if (aligned > 0) player.WritePcm(buf, 0, aligned);
                     }
                 }
-                catch (Exception ex)
+                catch
                 {
                     if (_audioActive && IsHandleCreated && !IsDisposed)
-                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Audio indisponivel (" + targetPort + "): " + ex.Message; });
+                        BeginInvoke((Action)delegate { _statusLbl.Text = "  Som indisponivel neste momento."; });
                 }
                 finally
                 {
@@ -2578,11 +2585,11 @@ namespace AudioBridgeWin
 
             _menu = new ContextMenuStrip();
             _statusItem = new ToolStripMenuItem("SinalLivre PC") { Enabled = false };
-            _ipItem = new ToolStripMenuItem("Copiar IP: " + _primaryIp);
+            _ipItem = new ToolStripMenuItem("Copiar endereco: " + _primaryIp);
             _ipItem.Click += delegate
             {
                 try { Clipboard.SetText(_primaryIp); } catch { }
-                _notifyIcon.ShowBalloonTip(1500, "SinalLivre PC", "IP copiado: " + _primaryIp, ToolTipIcon.Info);
+                _notifyIcon.ShowBalloonTip(1500, "SinalLivre PC", "Endereco copiado: " + _primaryIp, ToolTipIcon.Info);
             };
 
             _toggleItem = new ToolStripMenuItem("Parar");
@@ -2592,26 +2599,26 @@ namespace AudioBridgeWin
                 else _engine.Start();
             };
 
-            _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis (Transmitir)");
+            _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis");
             _modePcToPhonesItem.Click += delegate { SwitchMode(BridgeMode.PcToPhones); };
 
-            _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC (Microfone + Ecra)");
+            _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC");
             _modePhoneMicItem.Click += delegate { SwitchMode(BridgeMode.PhoneMicToPc); };
 
             var modeMenu = new ToolStripMenuItem("Modo");
             modeMenu.DropDownItems.Add(_modePcToPhonesItem);
             modeMenu.DropDownItems.Add(_modePhoneMicItem);
 
-            _contentAudioItem = new ToolStripMenuItem("So Audio");
+            _contentAudioItem = new ToolStripMenuItem("So Som");
             _contentAudioItem.Click += delegate { SwitchContentMode(PcContentMode.AudioOnly); };
 
-            _contentAudioVideoItem = new ToolStripMenuItem("Audio + Video (Ecra)");
+            _contentAudioVideoItem = new ToolStripMenuItem("Som + Ecra");
             _contentAudioVideoItem.Click += delegate { SwitchContentMode(PcContentMode.AudioAndVideo); };
 
-            _contentVideoItem = new ToolStripMenuItem("So Video (Ecra)");
+            _contentVideoItem = new ToolStripMenuItem("So Ecra");
             _contentVideoItem.Click += delegate { SwitchContentMode(PcContentMode.VideoOnly); };
 
-            _contentMenuItem = new ToolStripMenuItem("Conteudo (PC -> Telemovel)");
+            _contentMenuItem = new ToolStripMenuItem("O que partilhar");
             _contentMenuItem.DropDownItems.Add(_contentAudioItem);
             _contentMenuItem.DropDownItems.Add(_contentAudioVideoItem);
             _contentMenuItem.DropDownItems.Add(_contentVideoItem);
@@ -2619,16 +2626,16 @@ namespace AudioBridgeWin
             _pinItem = new ToolStripMenuItem("Definir PIN da Sala...");
             _pinItem.Click += delegate { PromptPinDialog(); };
 
-            _targetsItem = new ToolStripMenuItem("Enviar para IPs especificos...");
+            _targetsItem = new ToolStripMenuItem("Enviar para dispositivos especificos...");
             _targetsItem.Click += delegate { PromptTargetsDialog(); };
 
-            _outputMenuItem = new ToolStripMenuItem("Saida de audio (Telemovel -> PC)");
+            _outputMenuItem = new ToolStripMenuItem("Saida de som (Telemovel -> PC)");
             PopulateOutputDevices();
 
-            _tvModeItem = new ToolStripMenuItem("Abrir Modo TV (Monitorizar Sala)...");
+            _tvModeItem = new ToolStripMenuItem("Ver Sala (Modo TV)...");
             _tvModeItem.Click += delegate { OpenTvWindow(); };
 
-            _phoneScreenItem = new ToolStripMenuItem("Ver Ecra do Telemovel...");
+            _phoneScreenItem = new ToolStripMenuItem("Ecra do Telemovel...");
             _phoneScreenItem.Click += delegate { GetOrCreatePhoneViewer().Show(); };
 
             var exitItem = new ToolStripMenuItem("Sair");
@@ -2676,6 +2683,8 @@ namespace AudioBridgeWin
                 }
             };
 
+            GetOrCreatePhoneViewer();
+
             _engine.PhoneScreenConnected += delegate(TcpClient client, string ip)
             {
                 _uiSync.Post(delegate
@@ -2691,7 +2700,7 @@ namespace AudioBridgeWin
 
             _engine.Start();
             UpdateUi();
-            _notifyIcon.ShowBalloonTip(2500, "SinalLivre PC activo", "IP: " + _primaryIp + " | Clique no icone para opcoes.", ToolTipIcon.Info);
+            _notifyIcon.ShowBalloonTip(2500, "SinalLivre PC pronto", "Endereco: " + _primaryIp + " | Clique no icone para opcoes.", ToolTipIcon.Info);
         }
 
         private PhoneScreenViewerForm GetOrCreatePhoneViewer()
@@ -2859,7 +2868,7 @@ namespace AudioBridgeWin
             _pinItem.Text = string.IsNullOrEmpty(_engine.RoomPin) ? "Definir PIN da Sala..." : ("PIN da Sala: " + _engine.RoomPin + "...");
             _targetsItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones && _engine.ContentMode == PcContentMode.AudioOnly);
             _outputMenuItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc);
-            _phoneScreenItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc);
+            _phoneScreenItem.Enabled = true;
 
             string modeStr = (_engine.Mode == BridgeMode.PcToPhones) ? _engine.GetContentLabel() : "Microfone + Ecra";
             string statusStr;
@@ -2874,7 +2883,7 @@ namespace AudioBridgeWin
             }
             else
             {
-                statusStr = "Receptor telemovel (Audio " + _engine.Port + " / Ecra " + _engine.VideoPort + ")";
+                statusStr = "Pronto a receber do telemovel";
             }
 
             _statusItem.Text = statusStr;
@@ -2932,7 +2941,7 @@ namespace AudioBridgeWin
             uiThread.Join();
         }
 
-        public static void RunReceiveScreen(int videoPort, string scriptDir)
+        public static void RunReceiveScreen(int port, int phoneScreenPort, string pcName, string scriptDir)
         {
             NativeWindowHelper.EnableDpiAwareness();
             NativeWindowHelper.HideConsole();
@@ -2943,8 +2952,37 @@ namespace AudioBridgeWin
                 var form = new PhoneScreenViewerForm(scriptDir);
                 IntPtr ensureHandle = form.Handle;
                 bool running = true;
-                var srv = new TcpListener(IPAddress.Any, videoPort);
+                var srv = new TcpListener(IPAddress.Any, phoneScreenPort);
                 srv.Start();
+
+                var beaconThread = new Thread(delegate()
+                {
+                    byte[] payload = Encoding.UTF8.GetBytes("AUDIOBRIDGE_PC_MIC|" + pcName + "|" + port + "|" + phoneScreenPort);
+                    while (running)
+                    {
+                        List<string> ips = AudioBridgeEngine.GetLocalIPv4Addresses();
+                        for (int i = 0; i < ips.Count; i++)
+                        {
+                            UdpClient udp = null;
+                            try
+                            {
+                                IPAddress localIp = IPAddress.Parse(ips[i]);
+                                udp = new UdpClient(new IPEndPoint(localIp, 0));
+                                udp.EnableBroadcast = true;
+                                udp.Send(payload, payload.Length, new IPEndPoint(IPAddress.Broadcast, 5001));
+                                byte[] b = localIp.GetAddressBytes();
+                                b[3] = 255;
+                                udp.Send(payload, payload.Length, new IPEndPoint(new IPAddress(b), 5001));
+                            }
+                            catch { }
+                            finally { if (udp != null) try { udp.Close(); } catch { } }
+                        }
+                        for (int i = 0; i < 20 && running; i++) Thread.Sleep(100);
+                    }
+                });
+                beaconThread.IsBackground = true;
+                beaconThread.Start();
+
                 var acceptThread = new Thread(delegate()
                 {
                     try
@@ -2970,7 +3008,7 @@ namespace AudioBridgeWin
             uiThread.Join();
         }
 
-        public static void RunTray(string connectIp, int port, int videoPort, int micPort, string contentMode, string pcName, string pin, bool micMode, string scriptDir)
+        public static void RunTray(string connectIp, int port, int videoPort, int phoneScreenPort, int micPort, string contentMode, string pcName, string pin, bool micMode, string scriptDir)
         {
             NativeWindowHelper.EnableDpiAwareness();
             NativeWindowHelper.HideConsole();
@@ -2979,6 +3017,7 @@ namespace AudioBridgeWin
                 ConnectTargets = connectIp ?? "",
                 Port = port,
                 VideoPort = videoPort,
+                PhoneScreenPort = phoneScreenPort,
                 MicPort = micPort,
                 ContentMode = ParseContentMode(contentMode),
                 PcName = pcName,
@@ -2999,7 +3038,7 @@ namespace AudioBridgeWin
             uiThread.Join();
         }
 
-        public static void RunConsole(string connectIp, int port, int videoPort, int micPort, string contentMode, string pcName, string pin, bool micMode, string scriptDir)
+        public static void RunConsole(string connectIp, int port, int videoPort, int phoneScreenPort, int micPort, string contentMode, string pcName, string pin, bool micMode, string scriptDir)
         {
             NativeWindowHelper.EnableDpiAwareness();
             var engine = new AudioBridgeEngine
@@ -3007,6 +3046,7 @@ namespace AudioBridgeWin
                 ConnectTargets = connectIp ?? "",
                 Port = port,
                 VideoPort = videoPort,
+                PhoneScreenPort = phoneScreenPort,
                 MicPort = micPort,
                 ContentMode = ParseContentMode(contentMode),
                 PcName = pcName,
@@ -3039,12 +3079,12 @@ if ([string]::IsNullOrEmpty($scriptDir)) { $scriptDir = (Get-Location).Path }
 if ($TvMode) {
     [AudioBridgeWin.ProgramRunner]::RunTvMode($Pin, $scriptDir)
 } elseif ($ReceiveScreen) {
-    [AudioBridgeWin.ProgramRunner]::RunReceiveScreen($VideoPort, $scriptDir)
+    [AudioBridgeWin.ProgramRunner]::RunReceiveScreen($Port, $PhoneScreenPort, $Name, $scriptDir)
 } elseif ($NoTray) {
     $ips = [AudioBridgeWin.AudioBridgeEngine]::GetLocalIPv4Addresses()
     Write-Host ""
-    Write-Host "SinalLivre PC (Modo Consola | Conteudo: $Content) | IP(s): $($ips -join ', ') | Audio: $Port | Video: $VideoPort | Mic: $MicPort" -ForegroundColor Cyan
-    [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $VideoPort, $MicPort, $Content, $Name, $Pin, $MicMode.IsPresent, $scriptDir)
+    Write-Host "SinalLivre PC | Endereco(s): $($ips -join ', ')" -ForegroundColor Cyan
+    [AudioBridgeWin.ProgramRunner]::RunConsole($Connect, $Port, $VideoPort, $PhoneScreenPort, $MicPort, $Content, $Name, $Pin, $MicMode.IsPresent, $scriptDir)
 } else {
-    [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $VideoPort, $MicPort, $Content, $Name, $Pin, $MicMode.IsPresent, $scriptDir)
+    [AudioBridgeWin.ProgramRunner]::RunTray($Connect, $Port, $VideoPort, $PhoneScreenPort, $MicPort, $Content, $Name, $Pin, $MicMode.IsPresent, $scriptDir)
 }
