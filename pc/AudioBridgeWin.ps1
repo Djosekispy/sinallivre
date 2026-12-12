@@ -51,7 +51,10 @@ namespace AudioBridgeWin
     public enum BridgeMode
     {
         PcToPhones = 0,
-        PhoneMicToPc = 1
+        PhoneMicToPc = 1,
+        PhoneScreenToPc = 2,
+        PhoneMicAndScreenToPc = 3,
+        ClassroomTv = 4
     }
 
     public enum PcContentMode
@@ -589,11 +592,26 @@ namespace AudioBridgeWin
                         StartWorker(delegate() { RunBeaconLoop(beacon); }, ApartmentState.MTA);
                     }
                 }
+                else if (Mode == BridgeMode.PhoneScreenToPc)
+                {
+                    StartWorker(delegate() { RunPhoneScreenServer(PhoneScreenPort); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + PhoneScreenPort + "|VIDEO"); }, ApartmentState.MTA);
+                }
+                else if (Mode == BridgeMode.PhoneMicAndScreenToPc)
+                {
+                    StartWorker(delegate() { RunPhoneMicReceiver(Port, OutputDeviceId); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunPhoneScreenServer(PhoneScreenPort); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + PhoneScreenPort + "|AUDIO_VIDEO"); }, ApartmentState.MTA);
+                }
+                else if (Mode == BridgeMode.ClassroomTv)
+                {
+                    Console.WriteLine("[OK] Modo TV activo (Ver Sala).");
+                }
                 else
                 {
                     StartWorker(delegate() { RunPhoneMicReceiver(Port, OutputDeviceId); }, ApartmentState.MTA);
                     StartWorker(delegate() { RunPhoneScreenServer(PhoneScreenPort); }, ApartmentState.MTA);
-                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + PhoneScreenPort); }, ApartmentState.MTA);
+                    StartWorker(delegate() { RunBeaconLoop("AUDIOBRIDGE_PC_MIC|" + PcName + "|" + Port + "|" + PhoneScreenPort + "|AUDIO"); }, ApartmentState.MTA);
                 }
             }
             NotifyState();
@@ -2558,6 +2576,9 @@ namespace AudioBridgeWin
         private readonly ToolStripMenuItem _toggleItem;
         private readonly ToolStripMenuItem _modePcToPhonesItem;
         private readonly ToolStripMenuItem _modePhoneMicItem;
+        private readonly ToolStripMenuItem _modePhoneScreenItem;
+        private readonly ToolStripMenuItem _modePhoneMicScreenItem;
+        private readonly ToolStripMenuItem _modeTvItem;
         private readonly ToolStripMenuItem _contentMenuItem;
         private readonly ToolStripMenuItem _contentAudioItem;
         private readonly ToolStripMenuItem _contentAudioVideoItem;
@@ -2595,19 +2616,48 @@ namespace AudioBridgeWin
             _toggleItem = new ToolStripMenuItem("Parar");
             _toggleItem.Click += delegate
             {
-                if (_engine.IsRunning) _engine.Stop();
-                else _engine.Start();
+                if (_engine.IsRunning)
+                {
+                    _engine.Stop();
+                }
+                else
+                {
+                    _engine.Start();
+                    if (_engine.Mode == BridgeMode.PhoneScreenToPc || _engine.Mode == BridgeMode.PhoneMicAndScreenToPc)
+                    {
+                        var viewer = GetOrCreatePhoneViewer();
+                        viewer.Show();
+                        viewer.BringToFront();
+                    }
+                    else if (_engine.Mode == BridgeMode.ClassroomTv)
+                    {
+                        OpenTvWindow();
+                    }
+                }
             };
 
-            _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis");
+            _modePcToPhonesItem = new ToolStripMenuItem("PC -> Telemoveis (Som / Ecra)");
             _modePcToPhonesItem.Click += delegate { SwitchMode(BridgeMode.PcToPhones); };
 
-            _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC");
+            _modePhoneMicItem = new ToolStripMenuItem("Telemovel -> PC (Microfone / Som)");
             _modePhoneMicItem.Click += delegate { SwitchMode(BridgeMode.PhoneMicToPc); };
+
+            _modePhoneScreenItem = new ToolStripMenuItem("Telemovel -> PC (Ecra e Controlo)");
+            _modePhoneScreenItem.Click += delegate { SwitchMode(BridgeMode.PhoneScreenToPc); };
+
+            _modePhoneMicScreenItem = new ToolStripMenuItem("Telemovel -> PC (Som + Ecra)");
+            _modePhoneMicScreenItem.Click += delegate { SwitchMode(BridgeMode.PhoneMicAndScreenToPc); };
+
+            _modeTvItem = new ToolStripMenuItem("Ver Sala (Modo TV)");
+            _modeTvItem.Click += delegate { SwitchMode(BridgeMode.ClassroomTv); };
 
             var modeMenu = new ToolStripMenuItem("Modo");
             modeMenu.DropDownItems.Add(_modePcToPhonesItem);
             modeMenu.DropDownItems.Add(_modePhoneMicItem);
+            modeMenu.DropDownItems.Add(_modePhoneScreenItem);
+            modeMenu.DropDownItems.Add(_modePhoneMicScreenItem);
+            modeMenu.DropDownItems.Add(new ToolStripSeparator());
+            modeMenu.DropDownItems.Add(_modeTvItem);
 
             _contentAudioItem = new ToolStripMenuItem("So Som");
             _contentAudioItem.Click += delegate { SwitchContentMode(PcContentMode.AudioOnly); };
@@ -2725,12 +2775,35 @@ namespace AudioBridgeWin
 
         private void SwitchMode(BridgeMode newMode)
         {
-            if (_engine.Mode == newMode) return;
+            if (_engine.Mode == newMode)
+            {
+                if (newMode == BridgeMode.PhoneScreenToPc || newMode == BridgeMode.PhoneMicAndScreenToPc)
+                {
+                    var viewer = GetOrCreatePhoneViewer();
+                    viewer.Show();
+                    viewer.BringToFront();
+                }
+                else if (newMode == BridgeMode.ClassroomTv)
+                {
+                    OpenTvWindow();
+                }
+                return;
+            }
             bool wasRunning = _engine.IsRunning;
             _engine.Stop();
             _engine.Mode = newMode;
             if (wasRunning) _engine.Start();
             UpdateUi();
+            if (newMode == BridgeMode.PhoneScreenToPc || newMode == BridgeMode.PhoneMicAndScreenToPc)
+            {
+                var viewer = GetOrCreatePhoneViewer();
+                viewer.Show();
+                viewer.BringToFront();
+            }
+            else if (newMode == BridgeMode.ClassroomTv)
+            {
+                OpenTvWindow();
+            }
         }
 
         private void SwitchContentMode(PcContentMode newContent)
@@ -2801,7 +2874,7 @@ namespace AudioBridgeWin
                 {
                     _engine.OutputDeviceId = devId;
                     PopulateOutputDevices();
-                    if (_engine.Mode == BridgeMode.PhoneMicToPc && _engine.IsRunning)
+                    if ((_engine.Mode == BridgeMode.PhoneMicToPc || _engine.Mode == BridgeMode.PhoneMicAndScreenToPc) && _engine.IsRunning)
                     {
                         _engine.Stop();
                         _engine.Start();
@@ -2861,16 +2934,27 @@ namespace AudioBridgeWin
             _toggleItem.Text = running ? "Parar transmissao" : "Iniciar transmissao";
             _modePcToPhonesItem.Checked = (_engine.Mode == BridgeMode.PcToPhones);
             _modePhoneMicItem.Checked = (_engine.Mode == BridgeMode.PhoneMicToPc);
+            _modePhoneScreenItem.Checked = (_engine.Mode == BridgeMode.PhoneScreenToPc);
+            _modePhoneMicScreenItem.Checked = (_engine.Mode == BridgeMode.PhoneMicAndScreenToPc);
+            _modeTvItem.Checked = (_engine.Mode == BridgeMode.ClassroomTv);
+
             _contentMenuItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones);
             _contentAudioItem.Checked = (_engine.ContentMode == PcContentMode.AudioOnly);
             _contentAudioVideoItem.Checked = (_engine.ContentMode == PcContentMode.AudioAndVideo);
             _contentVideoItem.Checked = (_engine.ContentMode == PcContentMode.VideoOnly);
+            _pinItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones || _engine.Mode == BridgeMode.ClassroomTv);
             _pinItem.Text = string.IsNullOrEmpty(_engine.RoomPin) ? "Definir PIN da Sala..." : ("PIN da Sala: " + _engine.RoomPin + "...");
             _targetsItem.Enabled = (_engine.Mode == BridgeMode.PcToPhones && _engine.ContentMode == PcContentMode.AudioOnly);
-            _outputMenuItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc);
+            _outputMenuItem.Enabled = (_engine.Mode == BridgeMode.PhoneMicToPc || _engine.Mode == BridgeMode.PhoneMicAndScreenToPc);
             _phoneScreenItem.Enabled = true;
 
-            string modeStr = (_engine.Mode == BridgeMode.PcToPhones) ? _engine.GetContentLabel() : "Microfone + Ecra";
+            string modeStr;
+            if (_engine.Mode == BridgeMode.PcToPhones) modeStr = _engine.GetContentLabel();
+            else if (_engine.Mode == BridgeMode.PhoneScreenToPc) modeStr = "Ecra do Telemovel";
+            else if (_engine.Mode == BridgeMode.PhoneMicAndScreenToPc) modeStr = "Som + Ecra do Telemovel";
+            else if (_engine.Mode == BridgeMode.ClassroomTv) modeStr = "Modo TV (Ver Sala)";
+            else modeStr = "Microfone do Telemovel";
+
             string statusStr;
             if (!running)
             {
@@ -2881,9 +2965,21 @@ namespace AudioBridgeWin
                 int c = _engine.ConnectedClients;
                 statusStr = "Activo - " + modeStr + " (" + c + " ligado" + (c == 1 ? "" : "s") + ")";
             }
+            else if (_engine.Mode == BridgeMode.PhoneScreenToPc)
+            {
+                statusStr = "A aguardar ecra do telemovel";
+            }
+            else if (_engine.Mode == BridgeMode.PhoneMicAndScreenToPc)
+            {
+                statusStr = "A receber som + ecra do telemovel";
+            }
+            else if (_engine.Mode == BridgeMode.ClassroomTv)
+            {
+                statusStr = "Modo TV activo (Ver Sala)";
+            }
             else
             {
-                statusStr = "Pronto a receber do telemovel";
+                statusStr = "A receber microfone do telemovel";
             }
 
             _statusItem.Text = statusStr;

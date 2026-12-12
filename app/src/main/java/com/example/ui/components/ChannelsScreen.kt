@@ -250,7 +250,11 @@ private fun ChannelListItem(
             PcMediaMode.AUDIO_VIDEO -> "Computador • Áudio + Vídeo"
             PcMediaMode.VIDEO -> "Computador • Só Vídeo"
         }
-        ChannelSource.PC_MIC -> "Microfone no PC"
+        ChannelSource.PC_MIC -> when (channel.mediaMode) {
+            PcMediaMode.VIDEO -> "Ecrã para o PC"
+            PcMediaMode.AUDIO_VIDEO -> "Som + Ecrã para o PC"
+            PcMediaMode.AUDIO -> "Microfone no PC"
+        }
         ChannelSource.PHONE -> "Telemóvel"
     }
 
@@ -259,7 +263,11 @@ private fun ChannelListItem(
             PcMediaMode.AUDIO -> Icons.Rounded.Computer
             PcMediaMode.AUDIO_VIDEO, PcMediaMode.VIDEO -> Icons.Rounded.Videocam
         }
-        ChannelSource.PC_MIC -> Icons.Rounded.Mic
+        ChannelSource.PC_MIC -> when (channel.mediaMode) {
+            PcMediaMode.VIDEO -> Icons.Rounded.Smartphone
+            PcMediaMode.AUDIO_VIDEO -> Icons.Rounded.Videocam
+            PcMediaMode.AUDIO -> Icons.Rounded.Mic
+        }
         ChannelSource.PHONE -> Icons.Rounded.Smartphone
     }
 

@@ -116,11 +116,17 @@ class NsdDiscoveryManager(context: Context) {
                         ?: AudioConstants.DEFAULT_PORT
                     val videoPort = parts.getOrNull(2)?.trim()?.toIntOrNull()?.takeIf { it in 1024..65535 }
                         ?: AudioConstants.DEFAULT_PHONE_SCREEN_PORT
+                    val mediaMode = when (parts.getOrNull(3)?.trim()?.uppercase()) {
+                        "VIDEO" -> PcMediaMode.VIDEO
+                        "AUDIO_VIDEO" -> PcMediaMode.AUDIO_VIDEO
+                        else -> PcMediaMode.AUDIO
+                    }
                     DiscoveredChannel(
                         name = pcName,
                         ip = cleanIp,
                         port = port,
                         source = ChannelSource.PC_MIC,
+                        mediaMode = mediaMode,
                         videoPort = videoPort,
                         phoneScreenPort = videoPort
                     )

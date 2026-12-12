@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.example.audio.AudioConstants
 import com.example.audio.PcMediaMode
+import com.example.audio.PhoneMediaMode
 import com.example.service.AudioSourceType
 import com.example.utils.NetworkUtils
 import com.example.utils.QrCodeUtils
@@ -87,13 +88,22 @@ class NetworkManagementTest {
         assertEquals(5003, videoOnlyChannel?.phoneScreenPort)
 
         val micWithVideoChannel = NsdDiscoveryManager.parseBeaconMessage(
-            message = "AUDIOBRIDGE_PC_MIC|Sala-PC|5000|5002",
+            message = "AUDIOBRIDGE_PC_MIC|Sala-PC|5000|5003|VIDEO",
             senderIp = "192.168.1.42"
         )
         assertNotNull(micWithVideoChannel)
         assertEquals(ChannelSource.PC_MIC, micWithVideoChannel?.source)
+        assertEquals(PcMediaMode.VIDEO, micWithVideoChannel?.mediaMode)
         assertEquals(5000, micWithVideoChannel?.port)
-        assertEquals(5002, micWithVideoChannel?.videoPort)
+        assertEquals(5003, micWithVideoChannel?.videoPort)
+        assertEquals(5003, micWithVideoChannel?.phoneScreenPort)
+
+        val micAndScreenChannel = NsdDiscoveryManager.parseBeaconMessage(
+            message = "AUDIOBRIDGE_PC_MIC|Sala-PC-2|5000|5003|AUDIO_VIDEO",
+            senderIp = "192.168.1.43"
+        )
+        assertNotNull(micAndScreenChannel)
+        assertEquals(PcMediaMode.AUDIO_VIDEO, micAndScreenChannel?.mediaMode)
 
         assertNull(NsdDiscoveryManager.parseBeaconMessage("AUDIOBRIDGE_PC|Local|5000", "127.0.0.1"))
         assertNull(NsdDiscoveryManager.parseBeaconMessage("OTHER_SERVICE|PC|5000", "192.168.1.22"))
@@ -134,12 +144,20 @@ class NetworkManagementTest {
         assertEquals(ReceiverSourceType.COMPUTER, vm.receiverSourceType.value)
         assertEquals("192.168.1.50", vm.pcIp.value)
 
-        // Seleccionar canal PC_MIC muda para Emissor -> Microfone
+        // Seleccionar canal PC_MIC muda para Emissor -> Microfone e acompanha o modo pedido pelo PC
         vm.selectDiscoveredChannel(
-            DiscoveredChannel(name = "LinuxPC", ip = "192.168.1.60", port = 5000, source = ChannelSource.PC_MIC)
+            DiscoveredChannel(
+                name = "LinuxPC",
+                ip = "192.168.1.60",
+                port = 5000,
+                source = ChannelSource.PC_MIC,
+                mediaMode = PcMediaMode.VIDEO,
+                phoneScreenPort = 5003
+            )
         )
         assertEquals(AppMode.SENDER, vm.selectedMode.value)
         assertEquals(AudioSourceType.MICROPHONE, vm.audioSourceType.value)
+        assertEquals(PhoneMediaMode.VIDEO, vm.phoneMediaMode.value)
         assertEquals("192.168.1.60", vm.targetIp.value)
 
         // Seleccionar canal PC com Áudio + Vídeo preserva mediaMode e videoPort

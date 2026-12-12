@@ -268,7 +268,21 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 setTargetPort(channel.port.toString())
                 setTargetIp(channel.ip)
                 setAudioSourceType(AudioSourceType.MICROPHONE)
-                recordRecentConnection(channel.ip, channel.name, RecentConnectionType.PC_MIC, channel.port)
+                setPhoneMediaMode(
+                    when (channel.mediaMode) {
+                        PcMediaMode.VIDEO -> PhoneMediaMode.VIDEO
+                        PcMediaMode.AUDIO_VIDEO -> PhoneMediaMode.AUDIO_VIDEO
+                        PcMediaMode.AUDIO -> PhoneMediaMode.AUDIO
+                    }
+                )
+                recordRecentConnection(
+                    ip = channel.ip,
+                    label = channel.name,
+                    type = RecentConnectionType.PC_MIC,
+                    port = channel.port,
+                    mediaMode = channel.mediaMode,
+                    videoPort = channel.phoneScreenPort
+                )
                 selectMode(AppMode.SENDER)
             }
             ChannelSource.PHONE -> {
@@ -292,9 +306,17 @@ class AudioBridgeViewModel(application: Application) : AndroidViewModel(applicat
                 selectMode(AppMode.RECEIVER)
             }
             RecentConnectionType.PC_MIC -> {
+                senderVideoPort = item.videoPort
                 setTargetPort(item.port.toString())
                 setTargetIp(item.ip)
                 setAudioSourceType(AudioSourceType.MICROPHONE)
+                setPhoneMediaMode(
+                    when (item.mediaMode) {
+                        PcMediaMode.VIDEO -> PhoneMediaMode.VIDEO
+                        PcMediaMode.AUDIO_VIDEO -> PhoneMediaMode.AUDIO_VIDEO
+                        PcMediaMode.AUDIO -> PhoneMediaMode.AUDIO
+                    }
+                )
                 selectMode(AppMode.SENDER)
             }
             RecentConnectionType.PHONE_TARGET -> {

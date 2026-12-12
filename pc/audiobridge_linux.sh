@@ -741,7 +741,7 @@ def find_annexb_start_code(data, offset):
 
 class LinuxAudioBridgeEngine:
     def __init__(self, on_update=None, on_log=None, on_phone_screen=None):
-        self.mode = "serve"  # "serve" ou "mic"
+        self.mode = "serve"  # "serve", "mic", "phone_screen", "mic_screen", "tv"
         self.content_mode = initial_content  # "audio", "audio_video", "video"
         self.mic_output_mode = "both"  # "both", "speakers", "virtual_mic"
         self.port = default_port
@@ -914,8 +914,12 @@ class LinuxAudioBridgeEngine:
         self._latest_pps = None
         self.interfaces = get_network_interfaces()
 
-        if self.mode == "mic":
+        if self.mode in ("mic", "mic_screen"):
             ok = self._start_mic_mode()
+        elif self.mode == "phone_screen":
+            ok = self._start_phone_screen_mode()
+        elif self.mode == "tv":
+            ok = self._start_tv_mode()
         else:
             ok = self._start_pc_media_mode()
 
@@ -1011,7 +1015,13 @@ class LinuxAudioBridgeEngine:
                 pin_flag = 1 if (self.room_pin or "").strip() else 0
                 raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.beacon_media_tag()}|{self.video_port}|{self.pc_mic_port}|{pin_flag}|{self.phone_screen_port}"
             else:
-                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.phone_screen_port}"
+                if self.mode == "phone_screen":
+                    phone_tag = "VIDEO"
+                elif self.mode == "mic_screen":
+                    phone_tag = "AUDIO_VIDEO"
+                else:
+                    phone_tag = "AUDIO"
+                raw_msg = f"{prefix}|{self.pc_name}|{self.port}|{self.phone_screen_port}|{phone_tag}"
             msg = raw_msg.encode("utf-8")
             ifaces = self.interfaces or get_network_interfaces()
             for _, local_ip, brd in ifaces:
@@ -1072,6 +1082,22 @@ class LinuxAudioBridgeEngine:
                     pass
 
         self._threads.append(threading.Thread(target=phone_screen_server, daemon=True))
+
+    def _start_phone_screen_mode(self):
+        if self.on_phone_screen is None:
+            self._last_error = "Janela de visualização indisponível."
+            self._log(f"[!] {self._last_error}")
+            return False
+        self._setup_phone_screen_server()
+        self._threads.append(threading.Thread(target=self._beacon_loop, args=("AUDIOBRIDGE_PC_MIC",), daemon=True))
+        for t in self._threads:
+            t.start()
+        self._log("[✓] Pronto para receber e controlar o ecrã do telemóvel.")
+        return True
+
+    def _start_tv_mode(self):
+        self._log("[✓] Modo TV activo. Seleccione um computador na janela Ver Sala.")
+        return True
 
     def _start_pc_media_mode(self):
         want_audio = self.content_mode in ("audio", "audio_video")
@@ -1882,20 +1908,24 @@ def run_interactive_cli():
     engine = LinuxAudioBridgeEngine()
     engine.start()
     content_cycle = ["audio", "audio_video", "video"]
+    mode_cycle = ["serve", "mic", "phone_screen", "mic_screen"]
+    mode_labels = {
+        "serve": f"PC -> Telemóveis ({engine.content_label()})",
+        "mic": "Telemóvel -> PC (Microfone / Som)",
+        "phone_screen": "Telemóvel -> PC (Ecrã e Controlo)",
+        "mic_screen": "Telemóvel -> PC (Som + Ecrã)",
+    }
     while True:
         print("\n==============================================================")
         print("  SinalLivre — Menu")
         print(f"  Estado      : {'ACTIVO' if engine.running else 'PARADO'}")
-        if engine.mode == "serve":
-            print(f"  Modo        : PC -> Telemóveis ({engine.content_label()})")
-        else:
-            print("  Modo        : Telemóvel -> PC")
+        print(f"  Modo        : {mode_labels.get(engine.mode, engine.mode)}")
         print(f"  Endereço    : {engine.all_ips_text()}")
         print(f"  Ligados     : {engine.client_count()}")
         print("--------------------------------------------------------------")
         print("  [r] Actualizar rede")
         print("  [s] Ligar / Parar")
-        print("  [m] Alternar Modo (PC -> Telemóveis / Telemóvel -> PC)")
+        print("  [m] Alternar Modo")
         if engine.mode == "serve":
             print("  [c] Conteúdo (Só Som / Som + Ecrã / Só Ecrã)")
         print("  [q] Sair")
@@ -1914,7 +1944,8 @@ def run_interactive_cli():
         elif choice == "m":
             was = engine.running
             engine.stop()
-            engine.mode = "mic" if engine.mode == "serve" else "serve"
+            idx = mode_cycle.index(engine.mode) if engine.mode in mode_cycle else 0
+            engine.mode = mode_cycle[(idx + 1) % len(mode_cycle)]
             if was:
                 engine.start()
         elif choice == "c" and engine.mode == "serve":
@@ -2904,8 +2935,11 @@ def run_gtk_gui():
     mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     mode_row.pack_start(Gtk.Label(label="Modo:", xalign=0), False, False, 0)
     mode_combo = Gtk.ComboBoxText()
-    mode_combo.append("serve", "PC → Telemóveis")
-    mode_combo.append("mic", "Telemóvel → PC")
+    mode_combo.append("serve", "PC → Telemóveis (Som / Ecrã)")
+    mode_combo.append("mic", "Telemóvel → PC (Microfone / Som)")
+    mode_combo.append("phone_screen", "Telemóvel → PC (Ecrã e Controlo)")
+    mode_combo.append("mic_screen", "Telemóvel → PC (Som + Ecrã)")
+    mode_combo.append("tv", "Ver Sala (Modo TV)")
     mode_combo.set_active(0)
     mode_row.pack_start(mode_combo, True, True, 0)
     cfg_box.pack_start(mode_row, False, False, 0)
@@ -3037,8 +3071,14 @@ def run_gtk_gui():
             if engine.mode == "serve":
                 c = engine.client_count()
                 status_text = f"● Activo ({engine.content_label()}) — {c} ligado(s)"
+            elif engine.mode == "phone_screen":
+                status_text = "● A aguardar ecrã do telemóvel"
+            elif engine.mode == "mic_screen":
+                status_text = "● A receber som + ecrã do telemóvel"
+            elif engine.mode == "tv":
+                status_text = "● Modo TV activo (Ver Sala)"
             else:
-                status_text = "● A receber do telemóvel"
+                status_text = "● A receber microfone do telemóvel"
             status_label.set_markup(f"<span foreground='#16A34A'><b>{GLib.markup_escape_text(status_text)}</b></span>")
         else:
             btn_toggle.set_label("Iniciar")
@@ -3049,15 +3089,20 @@ def run_gtk_gui():
             else:
                 status_label.set_markup("<span foreground='#6B7280'><b>○ Parado</b></span>")
 
-        content_row.set_sensitive(engine.mode == "serve")
-        mic_out_row.set_visible(engine.mode == "mic")
-        pin_row.set_visible(engine.mode == "serve")
+        is_serve = (engine.mode == "serve")
+        is_mic_audio = (engine.mode in ("mic", "mic_screen"))
+        content_row.set_visible(is_serve)
+        content_row.set_sensitive(is_serve)
+        mic_out_row.set_visible(is_mic_audio)
+        pin_row.set_visible(is_serve)
         pin_row.set_sensitive(not engine.running)
-        privacy_lbl.set_visible(engine.running and engine.mode == "serve" and engine.content_mode != "audio")
+        ips_row.set_visible(is_serve)
+        privacy_lbl.set_visible(engine.running and is_serve and engine.content_mode != "audio")
         btn_phone_screen.set_sensitive(True)
-        sink_row.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode != "video")
+        sink_row.set_visible(is_serve)
+        sink_row.set_sensitive(not engine.running and is_serve and engine.content_mode != "video")
         mode_combo.set_sensitive(True)
-        target_entry.set_sensitive(not engine.running and engine.mode == "serve" and engine.content_mode == "audio")
+        target_entry.set_sensitive(not engine.running and is_serve and engine.content_mode == "audio")
 
         if tray_status_item is not None:
             tray_status_item.set_label(f"{engine.primary_ip()} ({'Activo' if engine.running else 'Parado'})")
@@ -3077,7 +3122,11 @@ def run_gtk_gui():
             engine.room_pin = pin_entry.get_text().strip()
             engine.selected_sink = sink_combo.get_active_id() or ""
             engine.connect_ips = target_entry.get_text().strip()
-            engine.start()
+            if engine.start():
+                if engine.mode in ("phone_screen", "mic_screen"):
+                    on_open_phone_screen()
+                elif engine.mode == "tv":
+                    on_open_tv()
         refresh_ui()
 
     def on_reload_ip(_widget=None):
@@ -3097,8 +3146,13 @@ def run_gtk_gui():
         engine.stop()
         engine.mode = new_mode
         engine.mic_output_mode = mic_out_combo.get_active_id() or "both"
-        if was_running:
-            engine.start()
+        if was_running and engine.start():
+            if new_mode in ("phone_screen", "mic_screen"):
+                on_open_phone_screen()
+            elif new_mode == "tv":
+                on_open_tv()
+        elif new_mode == "tv":
+            on_open_tv()
         refresh_ui()
 
     def on_mic_out_changed(_widget):
@@ -3106,7 +3160,7 @@ def run_gtk_gui():
         if new_out == engine.mic_output_mode:
             return
         engine.mic_output_mode = new_out
-        if engine.running and engine.mode == "mic":
+        if engine.running and engine.mode in ("mic", "mic_screen"):
             engine.stop()
             engine.start()
         refresh_ui()
@@ -3207,8 +3261,8 @@ def run_gtk_gui():
 
     populate_sinks()
     engine.start()
-    refresh_ui()
     win.show_all()
+    refresh_ui()
     Gtk.main()
 
 
@@ -3237,8 +3291,14 @@ def run_tk_gui():
             btn_toggle.config(text="Parar")
             if engine.mode == "serve":
                 status_var.set(f"Activo ({engine.content_label()}) — {engine.client_count()} ligado(s)")
+            elif engine.mode == "phone_screen":
+                status_var.set("A aguardar ecrã do telemóvel")
+            elif engine.mode == "mic_screen":
+                status_var.set("A receber som + ecrã do telemóvel")
+            elif engine.mode == "tv":
+                status_var.set("Modo TV activo (Ver Sala)")
             else:
-                status_var.set("A receber do telemóvel")
+                status_var.set("A receber microfone do telemóvel")
         else:
             btn_toggle.config(text="Iniciar")
             status_var.set(f"Erro: {engine._last_error}" if engine._last_error else "Parado")
@@ -3269,12 +3329,19 @@ def run_tk_gui():
         engine.stop()
         engine.mode = mode_var.get()
         engine.content_mode = content_var.get()
-        if was:
+        if engine.mode == "tv" and os.path.exists(script_path):
+            subprocess.Popen([script_path, "--tv"])
+        elif engine.mode in ("phone_screen", "mic_screen") and os.path.exists(script_path):
+            subprocess.Popen([script_path, "--receive-screen"])
+        if was and engine.mode != "phone_screen":
             engine.start()
         refresh()
 
-    ttk.Radiobutton(frame, text="PC → Telemóveis", variable=mode_var, value="serve", command=switch_mode).pack(anchor="w")
-    ttk.Radiobutton(frame, text="Telemóvel → PC", variable=mode_var, value="mic", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="PC → Telemóveis (Som / Ecrã)", variable=mode_var, value="serve", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="Telemóvel → PC (Microfone / Som)", variable=mode_var, value="mic", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="Telemóvel → PC (Ecrã e Controlo)", variable=mode_var, value="phone_screen", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="Telemóvel → PC (Som + Ecrã)", variable=mode_var, value="mic_screen", command=switch_mode).pack(anchor="w")
+    ttk.Radiobutton(frame, text="Ver Sala (Modo TV)", variable=mode_var, value="tv", command=switch_mode).pack(anchor="w")
 
     ttk.Label(frame, text="Partilhar:").pack(anchor="w", pady=(8, 2))
     content_row = ttk.Frame(frame)
