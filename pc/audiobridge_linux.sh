@@ -2071,6 +2071,8 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
                 break
             if magic == b"ABJP":
                 on_jpeg(payload)
+            elif magic == b"ABRS":
+                close_ffmpeg()
             elif magic == b"ABH4":
                 if not start_ffmpeg():
                     if on_status:
@@ -2094,6 +2096,7 @@ def decode_video_stream_to_jpegs(conn, stop_event, on_jpeg, on_status=None, pin=
 
 class PhoneScreenViewerWindow:
     def __init__(self, on_log=None):
+        import math
         import gi
         gi.require_version("Gtk", "3.0")
         gi.require_version("Gdk", "3.0")
@@ -2104,6 +2107,7 @@ class PhoneScreenViewerWindow:
         self.Gdk = Gdk
         self.GdkPixbuf = GdkPixbuf
         self.GLib = GLib
+        self._math = math
         self.on_log = on_log
 
         self._conn = None
@@ -2113,29 +2117,99 @@ class PhoneScreenViewerWindow:
         self._draw_rect = (0, 0, 1, 1)
         self._press_xy = None
         self._press_time = 0.0
-        self._remote_active = False
+        self._is_landscape = None
+        self._connected = False
 
-        self.win = Gtk.Window(title="SinalLivre — Ecrã do Telemóvel")
-        self.win.set_default_size(460, 780)
+        css = b"""
+        window.phone-shell {
+            background-color: #0B1120;
+            color: #E2E8F0;
+        }
+        .phone-body {
+            background-color: #111827;
+            border: 2px solid #334155;
+            border-radius: 26px;
+            padding: 8px 10px 10px 10px;
+        }
+        .phone-notch {
+            background-color: #1E293B;
+            border: 1px solid #334155;
+            border-radius: 999px;
+            min-width: 56px;
+            min-height: 7px;
+        }
+        button.phone-btn {
+            background-image: none;
+            background-color: #1E293B;
+            color: #E2E8F0;
+            border: 1px solid #334155;
+            border-radius: 12px;
+            padding: 4px 10px;
+            min-height: 28px;
+            box-shadow: none;
+        }
+        button.phone-btn:hover {
+            background-color: #334155;
+            color: #FFFFFF;
+        }
+        button.phone-btn:checked {
+            background-color: #2563EB;
+            border-color: #3B82F6;
+            color: #FFFFFF;
+        }
+        entry.phone-input {
+            background-color: #0F172A;
+            color: #F8FAFC;
+            border: 1px solid #334155;
+            border-radius: 10px;
+            padding: 4px 8px;
+        }
+        """
+        provider = Gtk.CssProvider()
+        try:
+            provider.load_from_data(css)
+            Gtk.StyleContext.add_provider_for_screen(
+                Gdk.Screen.get_default(),
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+        except Exception:
+            pass
+
+        self.win = Gtk.Window(title="SinalLivre — Telemóvel")
+        self.win.get_style_context().add_class("phone-shell")
+        self.win.set_default_size(390, 780)
         self.win.connect("delete-event", self._on_delete)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        root.set_border_width(8)
-        self.win.add(root)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        outer.set_border_width(8)
+        self.win.add(outer)
 
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        body.get_style_context().add_class("phone-body")
+        outer.pack_start(body, True, True, 0)
+
+        # Topo minimalista: pequeno sinalizador Ligado/Desligado + cápsula de altifalante + botão teclado
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.status_lbl = Gtk.Label(xalign=0)
-        self.status_lbl.set_markup("<b>À espera do ecrã do telemóvel…</b>")
-        top.pack_start(self.status_lbl, True, True, 0)
-        root.pack_start(top, False, False, 0)
+        self.status_lbl.set_tooltip_text("Estado da ligação do telemóvel")
+        top.pack_start(self.status_lbl, False, False, 2)
 
-        hint_lbl = Gtk.Label(xalign=0)
-        hint_lbl.set_line_wrap(True)
-        hint_lbl.set_markup(
-            "<small>Clique para tocar ou arraste para deslizar. Para controlar o telemóvel, active Acessibilidade → SinalLivre.</small>"
-        )
-        root.pack_start(hint_lbl, False, False, 0)
+        notch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        notch_box.set_halign(Gtk.Align.CENTER)
+        notch = Gtk.Box()
+        notch.get_style_context().add_class("phone-notch")
+        notch.set_valign(Gtk.Align.CENTER)
+        notch_box.pack_start(notch, False, False, 0)
+        top.pack_start(notch_box, True, True, 0)
 
+        self.btn_kbd = Gtk.ToggleButton(label="⌨")
+        self.btn_kbd.get_style_context().add_class("phone-btn")
+        self.btn_kbd.set_tooltip_text("Escrever texto no telemóvel")
+        top.pack_end(self.btn_kbd, False, False, 0)
+        body.pack_start(top, False, False, 0)
+
+        # Ecrã do telemóvel
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_hexpand(True)
         self.canvas.set_vexpand(True)
@@ -2147,13 +2221,45 @@ class PhoneScreenViewerWindow:
         self.canvas.connect("draw", self._on_draw)
         self.canvas.connect("button-press-event", self._on_btn_press)
         self.canvas.connect("button-release-event", self._on_btn_release)
-        root.pack_start(self.canvas, True, True, 0)
+        body.pack_start(self.canvas, True, True, 0)
 
-        nav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        btn_back = Gtk.Button(label="◀ Voltar")
-        btn_home = Gtk.Button(label="⌂ Início")
-        btn_recents = Gtk.Button(label="▢ Recentes")
+        # Campo de texto oculto por defeito para manter aparência limpa de telemóvel
+        self.text_revealer = Gtk.Revealer()
+        self.text_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_UP)
+        txt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.text_entry = Gtk.Entry()
+        self.text_entry.get_style_context().add_class("phone-input")
+        self.text_entry.set_placeholder_text("Escrever texto…")
+        self.text_entry.connect("activate", self._on_send_text)
+        btn_send = Gtk.Button(label="Enviar")
+        btn_send.get_style_context().add_class("phone-btn")
+        btn_send.connect("clicked", self._on_send_text)
+        txt_row.pack_start(self.text_entry, True, True, 0)
+        txt_row.pack_start(btn_send, False, False, 0)
+        self.text_revealer.add(txt_row)
+        body.pack_start(self.text_revealer, False, False, 0)
+
+        self.btn_kbd.connect(
+            "toggled",
+            lambda b: (
+                self.text_revealer.set_reveal_child(b.get_active()),
+                self.text_entry.grab_focus() if b.get_active() else None,
+            ),
+        )
+
+        # Barra de navegação inferior estilo Android
+        nav_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        nav_row.set_homogeneous(True)
+        btn_back = Gtk.Button(label="◀")
+        btn_home = Gtk.Button(label="●")
+        btn_recents = Gtk.Button(label="▢")
         btn_bs = Gtk.Button(label="⌫")
+        btn_back.set_tooltip_text("Voltar")
+        btn_home.set_tooltip_text("Início")
+        btn_recents.set_tooltip_text("Aplicações recentes")
+        btn_bs.set_tooltip_text("Apagar carácter")
+        for b in (btn_back, btn_home, btn_recents, btn_bs):
+            b.get_style_context().add_class("phone-btn")
         btn_back.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "back"}))
         btn_home.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "home"}))
         btn_recents.connect("clicked", lambda _w: self._send_cmd({"cmd": "nav", "action": "recents"}))
@@ -2161,18 +2267,19 @@ class PhoneScreenViewerWindow:
         nav_row.pack_start(btn_back, True, True, 0)
         nav_row.pack_start(btn_home, True, True, 0)
         nav_row.pack_start(btn_recents, True, True, 0)
-        nav_row.pack_start(btn_bs, False, False, 0)
-        root.pack_start(nav_row, False, False, 0)
+        nav_row.pack_start(btn_bs, True, True, 0)
+        body.pack_start(nav_row, False, False, 0)
 
-        txt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.text_entry = Gtk.Entry()
-        self.text_entry.set_placeholder_text("Escrever texto no telemóvel…")
-        self.text_entry.connect("activate", self._on_send_text)
-        btn_send = Gtk.Button(label="Enviar Texto")
-        btn_send.connect("clicked", self._on_send_text)
-        txt_row.pack_start(self.text_entry, True, True, 0)
-        txt_row.pack_start(btn_send, False, False, 0)
-        root.pack_start(txt_row, False, False, 0)
+        self._set_connection_badge(False)
+
+    def _set_connection_badge(self, connected):
+        self._connected = bool(connected)
+        if connected:
+            self.status_lbl.set_markup("<span foreground='#22C55E'><small>● Ligado</small></span>")
+            self.status_lbl.set_tooltip_text("Telemóvel ligado")
+        else:
+            self.status_lbl.set_markup("<span foreground='#94A3B8'><small>○ Desligado</small></span>")
+            self.status_lbl.set_tooltip_text("Sem ligação activa")
 
     def show(self):
         self.win.show_all()
@@ -2183,7 +2290,7 @@ class PhoneScreenViewerWindow:
         self.win.hide()
         return True
 
-    def close_stream(self):
+    def close_stream(self, notify_ui=True):
         self._stop_event.set()
         with self._conn_lock:
             if self._conn is not None:
@@ -2192,9 +2299,58 @@ class PhoneScreenViewerWindow:
                 except OSError:
                     pass
                 self._conn = None
+        self._pixbuf = None
+        self._is_landscape = None
+        if notify_ui:
+            try:
+                self.GLib.idle_add(self._set_connection_badge, False)
+                self.GLib.idle_add(self.canvas.queue_draw)
+            except Exception:
+                pass
+
+    def _adapt_window_orientation(self, iw, ih):
+        if iw <= 0 or ih <= 0:
+            return
+        is_land = iw > ih
+        if self._is_landscape == is_land:
+            return
+        self._is_landscape = is_land
+
+        work_w, work_h = 1280, 800
+        try:
+            disp = self.Gdk.Display.get_default()
+            if disp is not None:
+                gdk_win = self.win.get_window()
+                mon = disp.get_monitor_at_window(gdk_win) if gdk_win is not None else disp.get_primary_monitor()
+                if mon is not None:
+                    wa = mon.get_workarea()
+                    if wa.width > 300 and wa.height > 300:
+                        work_w, work_h = wa.width, wa.height
+        except Exception:
+            pass
+
+        pad_w = 36
+        chrome_h = 104
+        ratio = iw / float(ih)
+        if is_land:
+            target_screen_w = min(int(work_w * 0.78) - pad_w, 920)
+            target_screen_h = int(round(target_screen_w / ratio))
+            max_screen_h = int(work_h * 0.80) - chrome_h
+            if target_screen_h > max_screen_h > 180:
+                target_screen_h = max_screen_h
+                target_screen_w = int(round(target_screen_h * ratio))
+        else:
+            target_screen_h = min(int(work_h * 0.84) - chrome_h, 740)
+            target_screen_w = int(round(target_screen_h * ratio))
+            max_screen_w = int(work_w * 0.72) - pad_w
+            if target_screen_w > max_screen_w > 180:
+                target_screen_w = max_screen_w
+                target_screen_h = int(round(target_screen_w / ratio))
+
+        self.win.resize(max(300, target_screen_w + pad_w), max(280, target_screen_h + chrome_h))
 
     def attach_connection(self, conn, addr):
-        self.close_stream()
+        self.close_stream(notify_ui=False)
         self._stop_event.clear()
         with self._conn_lock:
             self._conn = conn
@@ -2206,10 +2362,7 @@ class PhoneScreenViewerWindow:
         except OSError:
             pass
         self.GLib.idle_add(self.show)
-        self.GLib.idle_add(
-            self.status_lbl.set_markup,
-            "<span foreground='#16A34A'><b>● Ecrã do telemóvel ligado</b></span>",
-        )
+        self.GLib.idle_add(self._set_connection_badge, True)
 
         def worker():
             def on_jpg(jpg):
@@ -2221,23 +2374,30 @@ class PhoneScreenViewerWindow:
                     if pb is not None:
                         def _update():
                             self._pixbuf = pb
+                            self._adapt_window_orientation(pb.get_width(), pb.get_height())
                             self.canvas.queue_draw()
                             return False
                         self.GLib.idle_add(_update)
                 except Exception:
                     pass
 
-            def on_err(msg):
-                self.GLib.idle_add(
-                    self.status_lbl.set_markup,
-                    "<span foreground='#6B7280'><b>○ Partilha interrompida</b></span>",
-                )
+            def on_err(_msg):
+                def _off():
+                    self._pixbuf = None
+                    self._is_landscape = None
+                    self._set_connection_badge(False)
+                    self.canvas.queue_draw()
+                    return False
+                self.GLib.idle_add(_off)
 
             decode_video_stream_to_jpegs(conn, self._stop_event, on_jpg, on_status=on_err)
-            self.GLib.idle_add(
-                self.status_lbl.set_markup,
-                "<span foreground='#6B7280'><b>○ Partilha terminada</b></span>",
-            )
+            def _ended():
+                self._pixbuf = None
+                self._is_landscape = None
+                self._set_connection_badge(False)
+                self.canvas.queue_draw()
+                return False
+            self.GLib.idle_add(_ended)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2259,27 +2419,66 @@ class PhoneScreenViewerWindow:
         self._send_cmd({"cmd": "text", "value": txt})
         self.text_entry.set_text("")
 
+    def _rounded_rect_path(self, cr, x, y, w, h, r):
+        r = max(0.0, min(r, min(w, h) / 2.0))
+        pi = self._math.pi
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, pi / 2)
+        cr.arc(x + r, y + h - r, r, pi / 2, pi)
+        cr.arc(x + r, y + r, r, pi, 3 * pi / 2)
+        cr.close_path()
+
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()
         w, h = max(1, alloc.width), max(1, alloc.height)
-        cr.set_source_rgb(0.06, 0.08, 0.11)
+        cr.set_source_rgb(0.067, 0.094, 0.153)  # #111827 moldura interna
         cr.paint()
+
+        self._rounded_rect_path(cr, 1, 1, w - 2, h - 2, 16)
+        cr.set_source_rgb(0.020, 0.027, 0.043)  # #05070B vidro do ecrã
+        cr.fill_preserve()
+        cr.set_source_rgb(0.145, 0.192, 0.275)
+        cr.set_line_width(1.2)
+        cr.stroke()
+
         pb = self._pixbuf
         if pb is None:
+            # Silhueta minimalista de telemóvel quando desligado
+            cx, cy = w / 2.0, h / 2.0
+            pw, ph = min(76.0, w * 0.34), min(134.0, h * 0.34)
+            if pw > ph * 0.62:
+                pw = ph * 0.54
+            self._rounded_rect_path(cr, cx - pw / 2.0, cy - ph / 2.0, pw, ph, 12)
+            cr.set_source_rgba(0.39, 0.45, 0.55, 0.35)
+            cr.set_line_width(2.0)
+            cr.stroke()
+            cr.arc(cx, cy, 8.0, 0, 2 * self._math.pi)
+            cr.set_source_rgba(0.39, 0.45, 0.55, 0.45)
+            cr.fill()
             return False
+
         iw, ih = pb.get_width(), pb.get_height()
         if iw <= 0 or ih <= 0:
             return False
-        scale = min(w / float(iw), h / float(ih))
+        pad = 3
+        avail_w = max(1, w - pad * 2)
+        avail_h = max(1, h - pad * 2)
+        scale = min(avail_w / float(iw), avail_h / float(ih))
         dw = max(1, int(iw * scale))
         dh = max(1, int(ih * scale))
         dx = (w - dw) // 2
         dy = (h - dh) // 2
         self._draw_rect = (dx, dy, dw, dh)
+
         scaled = pb.scale_simple(dw, dh, self.GdkPixbuf.InterpType.BILINEAR)
         if scaled is not None:
+            cr.save()
+            self._rounded_rect_path(cr, dx, dy, dw, dh, 13)
+            cr.clip()
             self.Gdk.cairo_set_source_pixbuf(cr, scaled, dx, dy)
             cr.paint()
+            cr.restore()
         return False
 
     def _to_norm(self, x, y):

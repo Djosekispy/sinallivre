@@ -26,6 +26,7 @@ object AudioConstants {
 
     const val VIDEO_MAGIC_H264 = 0x41424834 // "ABH4"
     const val VIDEO_MAGIC_JPEG = 0x41424A50 // "ABJP"
+    const val VIDEO_MAGIC_RESET = 0x41425253 // "ABRS"
 
     // Jitter Buffer (60ms a 100ms de buffer inicial = 3 a 5 pacotes)
     const val INITIAL_BUFFER_PACKETS = 4

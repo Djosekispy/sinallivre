@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 import com.example.audio.AudioConstants
@@ -116,17 +117,34 @@ class ScreenCaptureStreamer(
                     readRemoteCommandsLoop(bufferedIn)
                 }
 
-                val (width, height, densityDpi) = computeCaptureDimensions()
-                Log.i(TAG, "A transmitir ecrã ${width}x${height} ($codec) para $targetIp:$videoPort")
+                Log.i(TAG, "A transmitir ecrã para $targetIp:$videoPort ($codec)")
 
                 if (codec == StreamCodec.H264) {
-                    val h264Ok = runH264StreamLoop(mediaProjection, width, height, densityDpi)
-                    if (!h264Ok && active.get() && currentCoroutineContext().isActive) {
-                        Log.w(TAG, "Fallback para JPEG após falha no codificador H.264")
-                        runJpegStreamLoop(mediaProjection, width, height, densityDpi)
+                    var lastDims: Triple<Int, Int, Int>? = null
+                    while (active.get() && currentCoroutineContext().isActive) {
+                        val (width, height, densityDpi) = computeCaptureDimensions()
+                        if (lastDims != null && (lastDims.first != width || lastDims.second != height)) {
+                            sendFrame(AudioConstants.VIDEO_MAGIC_RESET, byteArrayOf(0, 0, 0, 1))
+                        }
+                        lastDims = Triple(width, height, densityDpi)
+                        Log.i(TAG, "Captura H.264 configurada para ${width}x${height}")
+                        val h264Ok = runH264StreamLoop(mediaProjection, width, height, densityDpi)
+                        if (!active.get() || !currentCoroutineContext().isActive) break
+                        if (!h264Ok) {
+                            Log.w(TAG, "Fallback para JPEG após falha no codificador H.264")
+                            while (active.get() && currentCoroutineContext().isActive) {
+                                val (jw, jh, jdpi) = computeCaptureDimensions()
+                                runJpegStreamLoop(mediaProjection, jw, jh, jdpi)
+                            }
+                            break
+                        }
                     }
                 } else {
-                    runJpegStreamLoop(mediaProjection, width, height, densityDpi)
+                    while (active.get() && currentCoroutineContext().isActive) {
+                        val (width, height, densityDpi) = computeCaptureDimensions()
+                        Log.i(TAG, "Captura JPEG configurada para ${width}x${height}")
+                        runJpegStreamLoop(mediaProjection, width, height, densityDpi)
+                    }
                 }
             } catch (e: Exception) {
                 if (active.get()) {
@@ -206,17 +224,28 @@ class ScreenCaptureStreamer(
     }
 
     private fun computeCaptureDimensions(): Triple<Int, Int, Int> {
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY)
         val rawW: Int
         val rawH: Int
         val densityDpi: Int
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (display != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val displayCtx = context.createDisplayContext(display)
+            val wm = displayCtx.getSystemService(WindowManager::class.java)
             val bounds = wm.currentWindowMetrics.bounds
             rawW = bounds.width().coerceAtLeast(320)
             rawH = bounds.height().coerceAtLeast(320)
-            densityDpi = context.resources.displayMetrics.densityDpi
+            densityDpi = displayCtx.resources.displayMetrics.densityDpi
+        } else if (display != null) {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            rawW = metrics.widthPixels.coerceAtLeast(320)
+            rawH = metrics.heightPixels.coerceAtLeast(320)
+            densityDpi = metrics.densityDpi
         } else {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealMetrics(metrics)
@@ -272,8 +301,18 @@ class ScreenCaptureStreamer(
 
             val bufferInfo = MediaCodec.BufferInfo()
             var cachedConfig: ByteArray? = null
+            var lastDimCheckMs = System.currentTimeMillis()
 
             while (active.get() && currentCoroutineContext().isActive) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastDimCheckMs >= 250L) {
+                    lastDimCheckMs = nowMs
+                    val (curW, curH, _) = computeCaptureDimensions()
+                    if (curW != width || curH != height) {
+                        Log.i(TAG, "Orientação alterada (H.264): ${width}x${height} -> ${curW}x${curH}")
+                        break
+                    }
+                }
                 val outIndex = codec.dequeueOutputBuffer(bufferInfo, 25_000L)
                 when {
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -415,7 +454,12 @@ class ScreenCaptureStreamer(
         )
 
         while (active.get() && currentCoroutineContext().isActive) {
-            kotlinx.coroutines.delay(150L)
+            kotlinx.coroutines.delay(220L)
+            val (curW, curH, _) = computeCaptureDimensions()
+            if (curW != width || curH != height) {
+                Log.i(TAG, "Orientação alterada (JPEG): ${width}x${height} -> ${curW}x${curH}")
+                break
+            }
         }
 
         reusableBitmap?.recycle()
